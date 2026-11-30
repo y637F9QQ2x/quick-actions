@@ -1,0 +1,30 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "Quick Actions",
+  "type": [
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "Cycle constant displays, edit constants, step through variable uses",
+  "longdescription": "Commands for the constant or variable under the cursor, made to be bound to keys. **No keys are bound by default: bind the commands in Edit > Keybindings (search for \"Quick Actions\").** They are also in Plugins > Quick Actions, the right-click menu and the command palette.\n\n* **Cycle Constant Display Forward / Backward**: step the constant under the cursor through hex, signed hex, signed and unsigned decimal, bitwise complement, character, byte-swapped character, binary, octal, float, double and FALSE/TRUE. Displays that would not change the text are skipped, so every press is visible. Works in disassembly and IL views.\n* **Display Constant as BOOL**: show 0 or 1 as FALSE or TRUE (defines the type QA_BOOL once).\n* **Reset Constant Display**: back to Binary Ninja's default display.\n* **Choose Constant...**: pick which constant of an instruction the display commands change.\n* **Edit Constant...**: type a new value (numbers, 'RIFF'-style character constants, expressions such as 0x1000+0x20, or symbols) and patch the instruction: in place when the encoding allows it (also bit fields and PC-relative targets), otherwise re-assembled and NOP-padded after you confirm the new bytes. One undo step.\n* **Next / Previous Variable Use**: step through the uses of the variable (or global) under the cursor in the order the IL text reads.\n* **Choose Variable to Follow...**: pick which variable the navigation commands follow.\n\nResults and failures appear in the log and the status bar. See the README for the settings.",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}
