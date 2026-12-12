@@ -62,7 +62,9 @@ _NUMBER = re.compile(
     re.VERBOSE,
 )
 _LEADING_ZERO = re.compile(r"[+-]?0[0-9_]*[1-9][0-9_]*")
-_CHAR_ITEM = r"(?:[\x20-\x26\x28-\x5b\x5d-\x7e]|\\(?:[0-7]{1,3}|[abtnrvf\"'?\\]|x[0-9a-fA-F]{2}))"
+# An octal escape takes up to three digits, as in C, so a body splits into items in only
+# one way and matching stays linear in the input length.
+_CHAR_ITEM = r"(?:[\x20-\x26\x28-\x5b\x5d-\x7e]|\\(?:[0-7]{3}|[0-7]{1,2}(?![0-7])|[abtnrvf\"'?\\]|x[0-9a-fA-F]{2}))"
 _CHARACTER = re.compile(r"(?P<prefix>le)?'(?P<body>" + _CHAR_ITEM + r"+)'")
 _ITEM = re.compile(_CHAR_ITEM)
 

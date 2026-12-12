@@ -573,6 +573,25 @@ def test_il_constants_that_cannot_be_located_are_refused_not_retargeted(where, c
     assert program.func.display_calls == []
 
 
+def test_a_long_token_before_an_il_constant_does_not_hide_it():
+    # printf("<2000 characters>", 5): only the token kinds before the constant matter, so a
+    # string longer than core tokens accept does not stop the display commands.
+    program = il_program(
+        "hlil",
+        tokens=[
+            bn.InstructionTextToken(T.TextToken, "printf("),
+            bn.InstructionTextToken(T.StringToken, '"' + "A" * 2000 + '"'),
+            bn.InstructionTextToken(T.OperandSeparatorToken, ", "),
+            integer_token(5, expr=4),
+            bn.InstructionTextToken(T.TextToken, ")"),
+        ],
+    )
+    cursor = adapter.Cursor(program.func, "hlil", instr_index=0, token=integer_token(5, expr=4))
+    change = adapter.cycle_display_at(program.bv, MOV_EAX, never_choose, cursor=cursor)
+    assert change.il == "hlil" and change.operand.operand == 1 and change.operand.value == 5
+    assert program.func.display_calls == [(MOV_EAX, 5, 1, D.SignedDecimalDisplayType, None)]
+
+
 def test_an_unlocated_il_constant_shown_by_the_instruction_uses_that_operand():
     # 0x1 is not found on the IL line (no line index), but the instruction has it: that is the constant meant.
     program = il_program()
@@ -1265,6 +1284,30 @@ def test_cancelling_an_edit(x64):
     assert x64.bv.writes == []
 
 
+def test_a_stopped_edit_ends_the_encoding_search_before_writing(x64):
+    # add esp, 0x10 -> 0x80 fits no byte-aligned field, so the bits would be probed.
+    told = []
+    with pytest.raises(adapter.Cancelled):
+        edit(x64, ADD_ESP, 0x80, should_stop=lambda: True, progress=told.append)
+    assert told == ["searching encodings"]
+    assert x64.bv.writes == [] and x64.arch.assemble_calls == []
+    assert x64.read(ADD_ESP, 3) == bytes.fromhex("83c410")
+
+
+def test_should_stop_is_asked_before_every_probe(x64, monkeypatch):
+    probes = []
+    decode = adapter._decode_value
+
+    def counting(site, operand, candidate):
+        probes.append(candidate)
+        return decode(site, operand, candidate)
+
+    monkeypatch.setattr(adapter, "_decode_value", counting)
+    with pytest.raises(adapter.Cancelled):
+        edit(x64, ADD_ESP, 0x80, should_stop=lambda: len(probes) >= 3)
+    assert len(probes) == 3 and x64.bv.writes == []
+
+
 @pytest.mark.parametrize("value", ["0x10", None, True, 1.0])
 def test_the_new_value_must_be_an_integer(x64, value):
     with pytest.raises(adapter.ActionError, match="must be an integer"):
@@ -1616,6 +1659,106 @@ def test_ensure_il_prepares_the_hlil_positions_for_the_navigation(x64):
     assert x64.func.root_renders == ["hlil"]  # the navigation reused what the background task read
     assert adapter.ensure_il(x64.func, "mlil", view=x64.bv) is True and x64.func.root_renders == ["hlil"]
     assert adapter.ensure_il(x64.func, "hlil") is True and x64.func.root_renders == ["hlil"]  # no view: no cache to fill
+
+
+def test_line_positions_cached_follows_the_line_cache(x64):
+    x64.func.add_variable("x", [MOV_EAX, JMP], il="hlil")
+    assert adapter.line_positions_cached(x64.bv, x64.func) is False
+    adapter._line_positions(x64.bv, x64.func, x64.func.hlil_if_available)
+    assert adapter.line_positions_cached(x64.bv, x64.func) is True
+    x64.func.reanalyze()  # a new HLIL object: the cached positions describe the old one
+    assert adapter.line_positions_cached(x64.bv, x64.func) is False
+    adapter._line_positions(x64.bv, x64.func, x64.func.hlil_if_available)
+    assert adapter.line_positions_cached(x64.bv, x64.func) is True
+    x64.func.il_ready["hlil"] = False  # without an HLIL nothing is generated to compare with
+    assert adapter.line_positions_cached(x64.bv, x64.func) is False and x64.func.il_requests == []
+    x64.func.il_ready["hlil"] = True
+    for number in range(adapter.LINE_CACHE_LIMIT):  # other functions push the entry out
+        function = x64.bv.add_function(0x500000 + 0x100 * number, 0x10)
+        function.add_variable("y", [0x500000 + 0x100 * number], il="hlil")
+        adapter._line_positions(x64.bv, function, function.hlil_if_available)
+    assert adapter.line_positions_cached(x64.bv, x64.func) is False
+    assert adapter.line_positions_cached(None, x64.func) is False
+    x64.bv.session_data[adapter._LINE_CACHE_KEY] = "junk"
+    assert adapter.line_positions_cached(x64.bv, x64.func) is False
+
+
+def test_a_stopped_hlil_reading_is_not_cached(x64):
+    x64.func.add_variable("x", [MOV_EAX, JMP], il="hlil")
+    il = x64.func.hlil_if_available
+    assert adapter._read_line_positions(il, should_stop=lambda: True) is adapter._STOPPED
+    assert adapter._line_positions(x64.bv, x64.func, il, should_stop=lambda: True) is None
+    assert adapter._LINE_CACHE_KEY not in x64.bv.session_data
+    assert adapter.ensure_il(x64.func, "hlil", view=x64.bv, should_stop=lambda: True) is True
+    assert adapter._LINE_CACHE_KEY not in x64.bv.session_data
+    assert not adapter.line_positions_cached(x64.bv, x64.func)
+    seen = []
+    assert adapter._line_positions(x64.bv, x64.func, il, should_stop=lambda: False, progress=seen.append) is not None
+    assert seen == [0] and adapter.line_positions_cached(x64.bv, x64.func)  # a complete reading is kept
+
+
+def test_long_hlil_texts_are_checked_for_cancellation_while_they_are_read(x64, monkeypatch):
+    x64.func.add_variable("x", [MOV_EAX, JMP], il="hlil")
+    count = 3 * adapter._LINE_CHECK_INTERVAL + 5
+    read = []
+
+    class Root:
+        @property
+        def lines(self):
+            for number in range(count):
+                read.append(number)
+                yield bn.FakeDisassemblyTextLine([], X64_BASE + number, None)
+
+    monkeypatch.setattr(bn.FakeILFunction, "root", property(lambda self: Root()))
+    checks = []
+    stopped = adapter._read_line_positions(
+        x64.func.hlil_if_available, should_stop=lambda: len(checks) >= 2, progress=checks.append
+    )
+    assert stopped is adapter._STOPPED and checks == [0, adapter._LINE_CHECK_INTERVAL]
+    assert len(read) == 2 * adapter._LINE_CHECK_INTERVAL + 1  # stopped at the next check
+    checks.clear()
+    positions = adapter._read_line_positions(x64.func.hlil_if_available, should_stop=lambda: False, progress=checks.append)
+    assert positions is not None and len(positions.address_lines) == count
+    assert checks == [0, 1024, 2048, 3072]
+
+    def broken_progress(number):
+        raise RuntimeError("task gone")
+
+    assert adapter._read_line_positions(x64.func.hlil_if_available, progress=broken_progress) is not None
+
+
+def test_uses_without_a_token_position_sort_after_the_placed_ones_mlil(x64):
+    # Two uses of v on one MLIL line: expression 3 on token position 2, expression 2 on no
+    # token.  Ordering the unplaced one by its raw id (2) would give both the key (0, 2),
+    # and one of them would be dropped.
+    x64.func.add_variable("w", [ADD_ESP, ADD_ESP])  # expressions 0 and 1
+    v = x64.func.add_variable("v", [MOV_EAX, MOV_EAX])  # expressions 2 and 3
+    placed = bn.InstructionTextToken(T.LocalVariableToken, "v")
+    placed.il_expr_index = 3
+    x64.func.il_lines["mlil"][MOV_EAX] = [
+        bn.InstructionTextToken(T.TextToken, "x"),
+        bn.InstructionTextToken(T.TextToken, " = "),
+        placed,
+    ]
+    cursor = adapter.Cursor(x64.func, "mlil", instr_index=0, token=placed, local_var=v)
+    result = go(x64, MOV_EAX, cursor=cursor)
+    assert (result.target, result.position, result.total, result.wrapped) == (MOV_EAX, 2, 2, False)
+    back = go(x64, MOV_EAX, cursor=cursor, forward=False)
+    assert (back.position, back.total, back.wrapped) == (2, 2, True)  # the placed use comes first
+
+
+def test_uses_without_a_token_position_sort_after_the_placed_ones_hlil(x64):
+    # The same in HLIL lines: expression 2 is found at (line, 1), expression 1 is on no token.
+    x64.func.add_variable("w", [ADD_ESP], il="hlil")  # expression 0
+    v = x64.func.add_variable("v", [MOV_EAX, MOV_EAX], il="hlil")  # expressions 1 and 2
+    placed = bn.InstructionTextToken(T.LocalVariableToken, "v")
+    placed.il_expr_index = 2
+    x64.func.il_lines["hlil"][MOV_EAX] = [bn.InstructionTextToken(T.TextToken, "return "), placed]
+    cursor = adapter.Cursor(x64.func, "hlil", instr_index=0, token=placed, local_var=v)
+    result = go(x64, MOV_EAX, il="hlil", cursor=cursor)
+    assert (result.target, result.position, result.total, result.wrapped) == (MOV_EAX, 2, 2, False)
+    back = go(x64, MOV_EAX, il="hlil", cursor=cursor, forward=False)
+    assert (back.position, back.total, back.wrapped) == (2, 2, True)
 
 
 def test_the_line_cache_is_bounded_and_per_function(x64):

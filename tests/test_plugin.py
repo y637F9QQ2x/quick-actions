@@ -129,6 +129,17 @@ def test_settings_that_cannot_be_registered_are_reported(monkeypatch):
     assert len(bn.logs("warn", "could not register the setting")) == len(SETTING_KEYS)
 
 
+def test_registering_again_in_the_same_process_does_not_warn(monkeypatch):
+    # A second copy of the plugin (or a reload) finds every key registered already:
+    # register_setting returns False for them, but each setting exists and works.
+    monkeypatch.setattr(plugin, "_REGISTERED", False)
+    assert plugin.register() is True
+    monkeypatch.setattr(plugin, "_REGISTERED", False)
+    assert plugin.register() is True
+    assert set(bn.Settings.schema) == SETTING_KEYS
+    assert not bn.logs("warn", "could not register the setting")
+
+
 # --------------------------------------------------------------- display
 
 
@@ -312,6 +323,64 @@ def test_edit_constant(commands, x64):
     assert "'A' or 'RIFF'" in labels[1] and "0x1000+0x20" in labels[1] and "memcpy" in labels[1]
     assert labels[2] == "New value:" and defaults == ["0x1"]
     assert bn.logs("info") == ["0x401000: 0x1 -> 0x20 (in place): b8 01 00 00 00 -> b8 20 00 00 00"]
+
+
+def test_edit_constant_runs_in_a_cancellable_background_task(commands, x64):
+    edit_with(commands, x64, MOV_EAX, "0x20")
+    (task,) = bn.BackgroundTaskThread.started
+    assert task.can_cancel is True and task.finished and not task.cancelled
+    assert x64.read(MOV_EAX, 5) == bytes.fromhex("b820000000")
+    lock = plugin._edit_lock(x64.bv)
+    assert lock.acquire(blocking=False)  # released when the task ended
+    lock.release()
+
+
+def test_only_one_edit_runs_per_file(commands, x64):
+    lock = plugin._edit_lock(x64.bv)
+    assert lock.acquire(blocking=False)
+    try:
+        edit_with(commands, x64, MOV_EAX, "0x20")
+    finally:
+        lock.release()
+    assert bn.BackgroundTaskThread.started == [] and x64.bv.writes == []
+    (box,) = bn.message_boxes
+    assert "an earlier Edit Constant in this file is still running" in box["text"]
+    assert plugin._edit_lock(x64.bv) is not plugin._navigation_lock(x64.bv)
+
+
+def test_cancelling_edit_constant_stops_the_encoding_search(commands, x64, monkeypatch):
+    probes = []
+    decode = adapter._decode_value
+
+    def counting(site, operand, candidate):
+        probes.append(candidate)
+        if len(probes) == 5:
+            bn.BackgroundTaskThread.started[-1].cancel()  # the user cancels the running task
+        return decode(site, operand, candidate)
+
+    monkeypatch.setattr(adapter, "_decode_value", counting)
+    edit_with(commands, x64, ADD_ESP, "0x80")  # fits no byte-aligned field: the bits are probed
+    (task,) = bn.BackgroundTaskThread.started
+    assert task.can_cancel and task.cancelled and task.finished
+    assert task.progress == "Quick Actions: Edit Constant: searching encodings"
+    assert 5 <= len(probes) < 5 + 2
+    assert x64.bv.writes == [] and x64.arch.assemble_calls == [] and bn.message_boxes == []
+    assert not bn.logs("info") and not bn.logs("warn") and not bn.logs("error")
+    lock = plugin._edit_lock(x64.bv)
+    assert lock.acquire(blocking=False)
+    lock.release()
+
+
+def test_an_edit_task_that_cannot_start_releases_the_lock(commands, x64, monkeypatch):
+    def refuse(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(bn.BackgroundTaskThread, "start", refuse)
+    edit_with(commands, x64, MOV_EAX, "0x20")
+    assert "can't start new thread" in bn.logs("error")[0] and x64.bv.writes == []
+    lock = plugin._edit_lock(x64.bv)
+    assert lock.acquire(blocking=False)
+    lock.release()
 
 
 @pytest.mark.parametrize(
@@ -726,6 +795,86 @@ def test_missing_hlil_is_generated_for_hlil_navigation(commands, variables):
     run(commands, "Previous Variable Use", variables, MOV_EAX)
     assert variables.func.il_requests == ["hlil"]
     assert bn.logs("info") == ["result: use 2 of 2 at 0x401026 (wrapped around)"]
+
+
+def test_a_cold_hlil_line_cache_is_filled_in_a_background_task(commands, variables, monkeypatch):
+    # The HLIL exists, but working out its line positions renders the whole text: not on the UI thread.
+    bn.Settings().set_string("quick_actions.navigationIL", "hlil")
+    assert variables.func.il_ready["hlil"]
+    renders = []
+    start = bn.BackgroundTaskThread.start
+
+    def recording_start(self):
+        before = list(variables.func.root_renders)
+        start(self)
+        renders.append((before, list(variables.func.root_renders)))
+
+    monkeypatch.setattr(bn.BackgroundTaskThread, "start", recording_start)
+    run(commands, "Next Variable Use", variables, MOV_EAX)
+    (task,) = bn.BackgroundTaskThread.started
+    assert task.can_cancel is True and task.finished
+    assert renders == [([], ["hlil"])]  # the text was rendered inside the task
+    assert bn.logs("info") == ["result: use 2 of 2 at 0x401026"]
+    run(commands, "Next Variable Use", variables, RETN)  # at the reached use: the positions are known now
+    assert len(bn.BackgroundTaskThread.started) == 1 and variables.func.root_renders == ["hlil"]
+    assert bn.logs("info")[-1] == "result: use 1 of 2 at 0x401000 (wrapped around)"
+
+
+def test_an_hlil_view_reads_the_line_positions_in_the_background_first(commands, variables):
+    ui.show(variables.bv, MOV_EAX, function=variables.func, view="hlil", instr_index=0)
+    run(commands, "Next Variable Use", variables, MOV_EAX)
+    assert len(bn.BackgroundTaskThread.started) == 1 and variables.func.root_renders == ["hlil"]
+    assert ui.frame_navigations == [(variables.bv, RETN, 1)] and len(bn.main_thread_calls) == 1
+    ui.show(variables.bv, RETN, function=variables.func, view="hlil", instr_index=1)
+    run(commands, "Next Variable Use", variables, RETN)  # warm: straight on the UI thread
+    assert len(bn.BackgroundTaskThread.started) == 1 and variables.func.root_renders == ["hlil"]
+    assert ui.frame_navigations[-1] == (variables.bv, MOV_EAX, 0) and len(bn.main_thread_calls) == 1
+
+
+def test_choose_variable_reads_a_cold_hlil_line_cache_in_the_background(commands, variables):
+    bn.Settings().set_string("quick_actions.navigationIL", "hlil")
+    bn.queue_answers("get_choice_input", 0, 0)
+    run(commands, "Choose Variable to Follow...", variables, MOV_EAX)
+    (task,) = bn.BackgroundTaskThread.started
+    assert task.can_cancel is True and task.finished
+    assert variables.func.root_renders == ["hlil"] and len(bn.main_thread_calls) == 1
+    assert bn.logs("info") == ["Next and Previous Variable Use now follow result (2 HLIL uses)"]
+    run(commands, "Choose Variable to Follow...", variables, MOV_EAX)  # warm: no task, no rendering
+    assert len(bn.BackgroundTaskThread.started) == 1 and variables.func.root_renders == ["hlil"]
+    assert len(bn.main_thread_calls) == 1
+    assert bn.logs("info")[-1] == "Next and Previous Variable Use now follow result (2 HLIL uses)"
+
+
+def test_a_cancelled_hlil_task_moves_nothing_and_keeps_nothing(commands, variables, monkeypatch):
+    bn.Settings().set_string("quick_actions.navigationIL", "hlil")
+    cancel = [True]
+
+    class Root:
+        def __init__(self, il):
+            self.il = il
+
+        @property
+        def lines(self):
+            real = bn._FakeRoot(self.il).lines
+            for number in range(2 * adapter._LINE_CHECK_INTERVAL):
+                if number == 3 and cancel[0]:
+                    cancel[0] = False
+                    bn.BackgroundTaskThread.started[-1].cancel()  # the user cancels while the lines are read
+                yield real[number] if number < len(real) else bn.FakeDisassemblyTextLine([], NOP, None)
+
+    monkeypatch.setattr(bn.FakeILFunction, "root", property(lambda self: Root(self)))
+    run(commands, "Next Variable Use", variables, MOV_EAX)
+    (task,) = bn.BackgroundTaskThread.started
+    assert task.can_cancel and task.cancelled and task.finished
+    assert task.progress == "Quick Actions: reading HLIL line 1"
+    assert variables.bv.navigations == [] and ui.frame_navigations == []
+    assert not bn.logs("info") and not bn.logs("warn") and not bn.logs("error")
+    assert adapter._LINE_CACHE_KEY not in variables.bv.session_data
+    assert not adapter.line_positions_cached(variables.bv, variables.func)
+    run(commands, "Next Variable Use", variables, MOV_EAX)  # the lock was released: the next press works
+    assert len(bn.BackgroundTaskThread.started) == 2
+    assert bn.logs("info") == ["result: use 2 of 2 at 0x401026"]
+    assert adapter.line_positions_cached(variables.bv, variables.func)
 
 
 def test_il_that_cannot_be_generated_is_reported(commands, variables):

@@ -5,10 +5,13 @@ right-click menu and can be bound to a key in Binary Ninja's keybindings editor.
 the UI running, each command first reads what is under the cursor (see
 :mod:`.ui_bridge`), so the constant or variable there is used without asking.
 
-The display and edit commands work on a single instruction (or IL line) and run
-immediately.  Variable navigation does too when the function's IL already exists;
-otherwise the IL is generated in a background task, which then moves the cursor (or,
-for Choose Variable to Follow, opens the list) on the main thread.  Every command is
+The display commands work on a single instruction (or IL line) and run immediately.
+Edit Constant runs in a cancellable background task, because finding an encoding for the
+new value can disassemble the instruction a few thousand times.  Variable navigation
+runs immediately when the function's IL already exists (and, for HLIL, the positions of
+its lines are known); otherwise the IL is generated and its lines are read in a
+background task, which then moves the cursor (or, for Choose Variable to Follow, opens
+the list) on the main thread.  Every command is
 valid wherever a binary view is open, so a key always runs its command, and a command
 that cannot act at the cursor says why.  Results and failures go to the log and to the
 status bar; only the commands that open dialogs anyway also report failures in a
@@ -393,8 +396,13 @@ def _confirm_reassembly(site: adapter.InstructionSite, candidate: bytes, padding
     return answer == bn.MessageBoxButtonResult.YesButton
 
 
-@_command("Edit Constant", notify=True)
-def edit_constant(bv: Any, address: int, cursor: adapter.Cursor) -> None:
+def _edit(
+    bv: Any,
+    address: int,
+    cursor: adapter.Cursor,
+    should_stop: Optional[Callable[[], bool]] = None,
+    progress: Optional[Callable[[str], None]] = None,
+) -> None:
     prompt = _ValuePrompt(bv, address)
     result = adapter.edit_constant_at(
         bv,
@@ -405,6 +413,8 @@ def edit_constant(bv: Any, address: int, cursor: adapter.Cursor) -> None:
         confirm=_confirm_reassembly,
         cursor=cursor,
         note=prompt.note,
+        should_stop=should_stop,
+        progress=progress,
     )
     if result.method == adapter.EDIT_UNCHANGED:
         text = f"{result.address:#x}: the constant already is {format_hex(result.new_value)}; nothing was written"
@@ -422,21 +432,114 @@ def edit_constant(bv: Any, address: int, cursor: adapter.Cursor) -> None:
 
 
 _NAVIGATION_LOCK_KEY = "quick_actions.navigation_lock"
+_EDIT_LOCK_KEY = "quick_actions.edit_lock"
 _LOCK_GUARD = threading.Lock()
+
+
+def _session_lock(bv: Any, key: str) -> Any:
+    """The lock stored under ``key`` in the view's session data (created on first use)."""
+    with _LOCK_GUARD:
+        try:
+            store = bv.session_data
+            lock = store.get(key)
+            if not (hasattr(lock, "acquire") and hasattr(lock, "release")):
+                lock = threading.Lock()
+                store[key] = lock
+            return lock
+        except Exception:
+            return threading.Lock()  # no session store: tasks are simply not serialised
 
 
 def _navigation_lock(bv: Any) -> Any:
     """The lock that keeps one background variable search per view at a time."""
-    with _LOCK_GUARD:
+    return _session_lock(bv, _NAVIGATION_LOCK_KEY)
+
+
+def _edit_lock(bv: Any) -> Any:
+    """The lock that keeps one Edit Constant per view at a time."""
+    return _session_lock(bv, _EDIT_LOCK_KEY)
+
+
+class _LockedTask(bn.BackgroundTaskThread):
+    """A cancellable background task that releases its view lock (once) when it ends.
+
+    ``_work`` runs under :func:`_guarded`, so failures are reported like those of the
+    command that started the task.
+    """
+
+    def __init__(self, progress: str, title: str, notify: bool, lock: Any) -> None:
+        super().__init__(progress, True)
+        self.title = title
+        self.notify = notify
+        self._lock = lock
+        self._released = False
+        self._release_guard = threading.Lock()
+
+    def release(self) -> None:
+        with self._release_guard:
+            if self._released:
+                return
+            self._released = True
+        self._lock.release()
+
+    def run(self) -> None:
         try:
-            store = bv.session_data
-            lock = store.get(_NAVIGATION_LOCK_KEY)
-            if not (hasattr(lock, "acquire") and hasattr(lock, "release")):
-                lock = threading.Lock()
-                store[_NAVIGATION_LOCK_KEY] = lock
-            return lock
-        except Exception:
-            return threading.Lock()  # no session store: searches are simply not serialised
+            _guarded(self.title, self.notify, self._work)
+        finally:
+            self.release()
+
+    def _stopped(self) -> bool:
+        return bool(self.cancelled)
+
+    def _work(self) -> None:
+        raise NotImplementedError
+
+
+def _start_task(lock: Any, busy: str, create: Callable[[Any], _LockedTask]) -> None:
+    """Start the task ``create(lock)`` makes, holding ``lock``; ``busy`` says why when it is taken."""
+    if not lock.acquire(blocking=False):
+        raise adapter.ActionError(busy)
+    task: Optional[_LockedTask] = None
+    try:
+        task = create(lock)
+        task.start()
+    except BaseException:
+        if task is None:
+            lock.release()
+        else:
+            task.release()
+        raise
+
+
+class _EditTask(_LockedTask):
+    """Runs Edit Constant: probing the instruction's bit fields can take a while.
+
+    The prompts and confirmations are Binary Ninja's interaction functions, which may be
+    called from a background task; cancelling the task ends the encoding search before
+    anything is written.
+    """
+
+    def __init__(self, bv: Any, address: int, cursor: adapter.Cursor, lock: Any) -> None:
+        super().__init__(f"{TITLE}: Edit Constant at {address:#x}", "Edit Constant", True, lock)
+        self.bv = bv
+        self.address = address
+        self.cursor = cursor
+
+    def _show_progress(self, text: str) -> None:
+        self.progress = f"{TITLE}: Edit Constant: {text}"
+
+    def _work(self) -> None:
+        _edit(self.bv, self.address, self.cursor, self._stopped, self._show_progress)
+
+
+@_command("Edit Constant", notify=True)
+def edit_constant(bv: Any, address: int, cursor: adapter.Cursor) -> None:
+    # The cursor was read on the main thread; the edit itself runs in a background task.
+    _start_task(
+        _edit_lock(bv),
+        "an earlier Edit Constant in this file is still running",
+        lambda lock: _EditTask(bv, address, cursor, lock),
+    )
 
 
 def _navigate_on_main_thread(bv: Any, target: adapter.NavigationTarget) -> bool:
@@ -476,12 +579,13 @@ def _on_main_thread(func: Callable[[], Any]) -> Any:
     return outcome["value"]
 
 
-class _NavigationTask(bn.BackgroundTaskThread):
-    """Generates the function's IL, which can take a while, and then runs ``then``.
+class _NavigationTask(_LockedTask):
+    """Generates the function's IL (and reads the HLIL lines), which can take a while, then runs ``then``.
 
     ``then`` runs in the task (variable navigation, which moves the cursor through the
     main thread) or is itself sent to the main thread (the variable list).  Failures are
-    reported like those of the command that started the task.
+    reported like those of the command that started the task.  A cancelled task ends
+    quietly without running ``then``.
     """
 
     def __init__(
@@ -496,34 +600,22 @@ class _NavigationTask(bn.BackgroundTaskThread):
         then: Callable[[], None],
         purpose: str = "to find variable uses",
     ) -> None:
-        super().__init__(f"{TITLE}: generating {il.upper()} {purpose}", False)
+        super().__init__(f"{TITLE}: generating {il.upper()} {purpose}", title, notify, lock)
         self.bv = bv
         self.address = address
         self.il = il
-        self.title = title
-        self.notify = notify
         self.cursor = cursor
         self.then = then
-        self._lock = lock
-        self._released = False
-        self._release_guard = threading.Lock()
 
-    def release(self) -> None:
-        with self._release_guard:
-            if self._released:
-                return
-            self._released = True
-        self._lock.release()
-
-    def run(self) -> None:
-        try:
-            _guarded(self.title, self.notify, self._work)
-        finally:
-            self.release()
+    def _reading(self, lines: int) -> None:
+        self.progress = f"{TITLE}: reading {self.il.upper()} line {lines + 1}"
 
     def _work(self) -> None:
         function = adapter.function_at(self.bv, self.address, self.cursor)
-        if not adapter.ensure_il(function, self.il, view=self.bv):
+        generated = adapter.ensure_il(function, self.il, view=self.bv, should_stop=self._stopped, progress=self._reading)
+        if self.cancelled:
+            return
+        if not generated:
             raise adapter.ActionError(f"the {self.il.upper()} of the function at {self.address:#x} cannot be generated")
         self.then()
 
@@ -539,26 +631,27 @@ def _start_il_task(
     purpose: str = "to find variable uses",
 ) -> None:
     """Generate the IL in a background task (one per view at a time), then run ``then``."""
-    lock = _navigation_lock(bv)
-    if not lock.acquire(blocking=False):
-        raise adapter.ActionError("an earlier variable search in this file is still running")
-    task: Optional[_NavigationTask] = None
-    try:
-        task = _NavigationTask(bv, address, il, title, notify, lock, cursor, then, purpose)
-        task.start()
-    except BaseException:
-        if task is None:
-            lock.release()
-        else:
-            task.release()
-        raise
+    _start_task(
+        _navigation_lock(bv),
+        "an earlier variable search in this file is still running",
+        lambda lock: _NavigationTask(bv, address, il, title, notify, lock, cursor, then, purpose),
+    )
+
+
+def _il_ready(bv: Any, function: Any, il: str) -> bool:
+    """True when a navigation command can run on the UI thread right away.
+
+    The IL must exist and, for HLIL, the positions of its lines must be known already:
+    working them out renders the whole HLIL text, which is left to a background task.
+    """
+    return adapter.il_available(function, il) and (il != "hlil" or adapter.line_positions_cached(bv, function))
 
 
 def _go_to_use(bv: Any, address: int, forward: bool, title: str, cursor: adapter.Cursor) -> None:
     wrap = _setting_bool(SETTING_WRAP_NAVIGATION, True)
     il = _navigation_il(cursor)
     function = adapter.function_at(bv, address, cursor)
-    if adapter.il_available(function, il):
+    if _il_ready(bv, function, il):
         result = adapter.navigate_variable_use(
             bv, address, _choose, forward=forward, wrap=wrap, il=il, navigate=ui_bridge.navigate, cursor=cursor
         )
@@ -593,7 +686,7 @@ def _choose_and_report(bv: Any, address: int, il: str, cursor: adapter.Cursor) -
 def choose_variable(bv: Any, address: int, cursor: adapter.Cursor) -> None:
     il = _navigation_il(cursor)
     function = adapter.function_at(bv, address, cursor)
-    if adapter.il_available(function, il):
+    if _il_ready(bv, function, il):
         _choose_and_report(bv, address, il, cursor)
         return
     # The IL is generated in the background; the list then opens on the main thread.
@@ -693,7 +786,8 @@ def _register_settings() -> None:
     settings = bn.Settings()
     settings.register_group(SETTINGS_GROUP, TITLE)
     for key, properties in SETTINGS:
-        if not settings.register_setting(key, json.dumps(properties)):
+        # A second copy of the plugin in the same process finds its keys registered already.
+        if not settings.register_setting(key, json.dumps(properties)) and not settings.contains(key):
             adapter.log_warn(f"could not register the setting {key}")
 
 

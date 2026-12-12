@@ -4,6 +4,13 @@ Commands for the constant or variable under the cursor, made to be bound to keys
 cycle how a constant is displayed, show 0 and 1 as `FALSE` and `TRUE`, change the
 value of a constant, and step through the uses of a variable.
 
+## Installation
+
+Install it from the Extension Manager (`Plugins > Manage Extensions`), or copy (or
+clone) this repository into the Binary Ninja user plugin directory (`Plugins > Open
+Plugin Folder...`) and restart Binary Ninja. It needs Binary Ninja build 10601 or later
+with Python 3 and no other packages.
+
 ## Commands
 
 The commands are listed under **Plugins > Quick Actions**, in the right-click menu and
@@ -13,15 +20,15 @@ for "Quick Actions").
 
 | Command | What it does |
 | --- | --- |
-| Cycle Constant Display Forward | Shows the constant under the cursor in the next display of the cycle below. |
-| Cycle Constant Display Backward | Shows it in the previous display of the cycle. |
-| Display Constant as BOOL | Shows a constant equal to 0 or 1 as `FALSE` or `TRUE`. |
-| Reset Constant Display | Gives the constant Binary Ninja's default display again. |
-| Choose Constant... | Picks which constant of the disassembly instruction the four commands above change. |
-| Edit Constant... | Asks for a new value and patches the instruction. |
-| Next Variable Use | Moves the cursor to the next use of the variable under the cursor. |
-| Previous Variable Use | Moves the cursor to the previous use of that variable. |
-| Choose Variable to Follow... | Picks which variable used at the cursor the two commands above follow. |
+| Plugins > Quick Actions > Cycle Constant Display Forward | Shows the constant under the cursor in the next display of the cycle below. |
+| Plugins > Quick Actions > Cycle Constant Display Backward | Shows it in the previous display of the cycle. |
+| Plugins > Quick Actions > Display Constant as BOOL | Shows a constant equal to 0 or 1 as `FALSE` or `TRUE`. |
+| Plugins > Quick Actions > Reset Constant Display | Gives the constant Binary Ninja's default display again. |
+| Plugins > Quick Actions > Choose Constant... | Picks which constant of the disassembly instruction the four commands above change. |
+| Plugins > Quick Actions > Edit Constant... | Asks for a new value and patches the instruction. |
+| Plugins > Quick Actions > Next Variable Use | Moves the cursor to the next use of the variable under the cursor. |
+| Plugins > Quick Actions > Previous Variable Use | Moves the cursor to the previous use of that variable. |
+| Plugins > Quick Actions > Choose Variable to Follow... | Picks which variable used at the cursor the two commands above follow. |
 
 ### Which constant or variable
 
@@ -177,6 +184,12 @@ Constant changes the disassembly instruction 'mov eax, 0x1' at 0x401000."), and 
 instruction's own constant is offered (with a list naming the same remark when it has
 several). Re-assembly needs an assembler for the architecture.
 
+Because probing the bits can disassemble the instruction a few thousand times, Edit
+Constant runs as a background task; its prompts and questions appear as usual.
+Cancelling the task while it searches for an encoding stops the search, and nothing is
+written. While it runs, a second Edit Constant in the same file is refused with a
+message.
+
 ### Variable navigation
 
 Uses the variables of Medium Level IL or High Level IL. With the default setting
@@ -194,11 +207,14 @@ After the last use, navigation wraps around to the first one (and the message sa
 
 When the function's IL of that level has not been generated yet, it is generated in a
 background task (shown in the status bar), which moves the cursor once it is done; for
-**Choose Variable to Follow...** the list of variables opens once it is done. While
-such a task runs for a file, further presses in that file are ignored with a message.
-The positions of the High Level IL lines are worked out once per function and kept
-until Binary Ninja analyses the function again, so repeated presses in a large
-function do not render its whole text each time.
+**Choose Variable to Follow...** the list of variables opens once it is done. With High
+Level IL, the first press in a function (and the first after Binary Ninja analyses it
+again) also works out the positions of its lines in such a task, because that renders
+the function's whole text. The positions are kept for the 8 most recently used
+functions of each file until the function is analysed again, so repeated presses do not
+render the text each time. While such a task runs for a file, further presses in that
+file are ignored with a message; the task can be cancelled, and then the cursor does
+not move.
 
 ### Feedback
 
@@ -225,27 +241,91 @@ Nothing is changed when a command fails.
 | `quick_actions.navigationIL` | Variable Navigation IL | `auto` | `auto` follows the IL of the view; `mlil` and `hlil` always use Medium or High Level IL. |
 | `quick_actions.displayCycle` | Constant Display Cycle | the cycle above | The displays the cycle commands step through, in order. Unknown names are ignored with a warning. |
 
+## Limitations
+
+- Re-assembly needs an assembler for the architecture; without one, a value that fits
+  neither a byte-aligned field nor a probed bit field cannot be stored.
+- Bit fields are probed only in instructions of up to 16 bytes. A field that is not
+  linear (such as an ARM modified immediate) is searched exhaustively only when it has
+  at most 12 bits.
+- High Level IL ordering reads at most 100,000 lines of a function, and the line
+  positions are kept for 8 functions per file.
+- Lifted IL and Mapped Medium Level IL views number their instructions differently
+  from Low and Medium Level IL, so there the commands work from the address of the
+  cursor line and navigation goes to an address rather than to an exact IL line.
+
+## Prior art
+
+Quick Actions is a small, independent helper. The ideas behind it come from tools that
+did this work long before it, and we are grateful to their authors:
+
+- **Binary Ninja** by [Vector 35](https://binary.ninja/) (commercial). Every display
+  that Quick Actions selects is one of Binary Ninja's own integer display types, and
+  Edit Constant relies on Binary Ninja's disassembler, assembler and patching API. Its
+  Patch menu (Edit current line, Convert to NOP) remains the general way to change
+  instructions; Quick Actions merely adds a few key-bindable shortcuts on top.
+- **IDA Pro** by [Hex-Rays](https://hex-rays.com/) (commercial). Its operand
+  representation commands (Edit > Operand type: hexadecimal, decimal, octal, binary,
+  character, enum member, change sign, bitwise negate, most with their own hotkey) made
+  changing how a constant reads a quick, everyday step; the display cycle here follows
+  that familiar workflow.
+- **Ghidra** by the [NSA Research Directorate](https://github.com/NationalSecurityAgency/ghidra)
+  (Apache-2.0). Its Convert actions show a scalar as signed or unsigned decimal or hex,
+  octal, character or binary.
+- **[Keypatch](https://github.com/keystone-engine/keypatch)** by Nguyen Anh Quynh and
+  Thanh Nguyen (GPL-2.0), the Keystone-based assembler plugin for IDA Pro. It
+  re-assembles an instruction and pads it with NOPs up to the next instruction
+  boundary; Edit Constant's re-assembly step follows the same idea, using Binary
+  Ninja's own assembler.
+- **[keypatch_binja](https://github.com/lwerdna/keypatch_binja)** by lwerdna (The
+  Unlicense), a remake of Keypatch for Binary Ninja that assembles with Keystone, fills
+  ranges with instructions or bytes and searches for instructions. It is the more
+  complete tool for assembling; Quick Actions covers just the narrow case of changing
+  one constant.
+
+No code from these projects is used; this implementation follows the public
+documentation of the Binary Ninja Python API, the C language's rules for character
+constants (ISO/IEC 9899) and the architecture manuals named in
+`quick_actions/core/immediate.py` (Intel SDM, Arm Architecture Reference Manuals,
+MIPS32, Power ISA and RISC-V) for its NOP encodings. Quick Actions is not affiliated
+with or endorsed by Vector 35, Hex-Rays, the NSA, the Keystone project or the authors
+named above.
+
 ## Development
 
 The algorithms live in `quick_actions/core/` and use only the Python standard
 library; `quick_actions/bn_adapter.py` converts between Binary Ninja objects and the
 core, `quick_actions/ui_bridge.py` reads the cursor from the UI (and imports
 `binaryninjaui` only when a UI exists), and `quick_actions/plugin.py` registers the
-settings and commands.
+settings and commands. The tests are run as in CI:
 
 ```
-python -m pytest
-python -m pytest --cov=quick_actions --cov-report=term-missing
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report
 ```
 
 The tests run against fake `binaryninja` and `binaryninjaui` modules in
 `tests/fake_binaryninja/`, whose architectures decode a small subset of x86/x86-64,
 MIPS32 and AArch64. `tests/test_api_conformance.py` compares the fake's signatures,
 dataclass fields and enum values, and the plugin's calls, with the Python sources of an
-installed Binary Ninja when one is found (set `BN_API_PATH` to point at it), and checks
-that the `binaryninjaui` names the UI bridge uses exist in the installed module;
-otherwise it is skipped.
+installed Binary Ninja when one is found, and checks that the `binaryninjaui` names the
+UI bridge uses exist in the installed module; otherwise it is skipped.
+
+| Variable | Effect |
+| --- | --- |
+| `BN_API_PATH` | The directory containing the `binaryninja` package of an installed Binary Ninja, for `tests/test_api_conformance.py` (otherwise the usual install locations are tried). |
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Copyright (c) 2026 Kazuma Matsumoto.
+The test stand-in in `tests/fake_binaryninja/` mirrors the names, signatures and enum
+values of the Binary Ninja Python API
+([Vector35/binaryninja-api](https://github.com/Vector35/binaryninja-api), MIT license,
+by Vector 35 Inc.) so that the tests run without Binary Ninja; it is written
+independently and copies no code from that repository. `.github/workflows/release.yml`
+is the unchanged release workflow of
+[Vector35/sample_plugin](https://github.com/Vector35/sample_plugin) (MIT license, by
+Vector 35 Inc.), which invites plugin authors to copy it. No other third-party code or
+data is included.
+
+MIT, see [LICENSE](LICENSE).

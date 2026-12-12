@@ -8,9 +8,14 @@ sequences (ISO/IEC 9899, 6.4.4.4) with ASCII values.
 
 from __future__ import annotations
 
+import re
+import time
+
 import pytest
 
+from quick_actions.core import literals
 from quick_actions.core.errors import EncodingError, ParseError
+from quick_actions.core.expression import parse_int_expression
 from quick_actions.core.literals import (
     FORMAT_STYLES,
     MAX_LITERAL_LENGTH,
@@ -194,6 +199,33 @@ MORE_CHARACTERS = [
 @pytest.mark.parametrize("text, expected", MORE_CHARACTERS)
 def test_multi_character_constants_and_c_escapes(text, expected):
     assert parse_int_literal(text) == expected
+
+
+def test_an_octal_escape_splits_into_items_in_only_one_way():
+    # C reads up to three octal digits greedily, so "\101" is one item and never "\10" + "1"
+    # or "\1" + "0" + "1"; the old pattern matched it as two and as three items.
+    assert re.fullmatch("(?:" + literals._CHAR_ITEM + "){2,3}", "\\101") is None
+    assert re.fullmatch("(?:" + literals._CHAR_ITEM + ")", "\\101") is not None
+    assert literals._ITEM.findall("\\1011") == ["\\101", "1"]
+    assert literals._ITEM.findall("\\18") == ["\\1", "8"]
+    assert literals._ITEM.findall("\\1234") == ["\\123", "4"]
+    assert literals._ITEM.findall("\\377\\07") == ["\\377", "\\07"]
+
+
+def test_unmatched_escape_heavy_character_constants_fail_quickly():
+    # The old pattern tried every way of splitting the octal escapes (3 ** escapes) before
+    # giving up.  17 escapes took tens of seconds; the bound only catches that algorithmic
+    # regression.  Do not raise the count: on a regression a larger one would hang CI.
+    unterminated = "'" + "\\101" * 17
+    bad_escape = "1+'" + "\\377" * 17 + "\\q'"
+    start = time.perf_counter()
+    with pytest.raises(ParseError):
+        parse_int_literal(unterminated)
+    with pytest.raises(ParseError):
+        parse_int_expression(unterminated)
+    with pytest.raises(ParseError):
+        parse_int_expression(bad_escape)
+    assert time.perf_counter() - start < 5
 
 
 def test_parse_character_constant_needs_the_exact_text():

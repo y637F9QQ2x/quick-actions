@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 import struct
+from itertools import islice
 from types import MappingProxyType
 from typing import Iterable, Mapping, Optional, Sequence
 
@@ -160,12 +161,12 @@ def parse_display_order(names: Iterable[str]) -> tuple[tuple[str, ...], tuple[st
     if isinstance(names, (str, bytes, bytearray)):
         raise ParseError("a display cycle is a list of display names, not one string")
     try:
-        items = list(names)
+        items = list(islice(names, 4 * len(ALL_DISPLAYS)))
     except TypeError:
         raise ParseError(f"a display cycle is a list of display names, not {type(names).__name__}") from None
     order: list[str] = []
     ignored: list[str] = []
-    for item in items[: 4 * len(ALL_DISPLAYS)]:
+    for item in items:
         key = normalize_display(item) if isinstance(item, str) else None
         if key is None:
             ignored.append(item[:32] if isinstance(item, str) else repr(item)[:32])

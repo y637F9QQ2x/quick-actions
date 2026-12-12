@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import itertools
+
 import pytest
 
 from quick_actions.core.display_cycle import (
@@ -436,6 +438,15 @@ def test_parse_display_order_is_bounded():
     assert len(ignored) == 4 * len(ALL_DISPLAYS) - 1 and all(len(name) == 32 for name in ignored)
     with pytest.raises(ParseError):
         parse_display_order(["x"] * 10_000 + ["hex"])  # only the first entries are read
+
+
+def test_parse_display_order_never_reads_past_its_cap():
+    # An endless iterable must not be read to the end: only the first entries count.
+    order, ignored = parse_display_order(itertools.cycle(["hex", "bogus"]))
+    assert order == ("hex",)
+    assert ignored == ("bogus",) * (2 * len(ALL_DISPLAYS))
+    with pytest.raises(ParseError):
+        parse_display_order(5)
 
 
 def test_enum_any_lets_the_enum_step_apply_to_any_value():

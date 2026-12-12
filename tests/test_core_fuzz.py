@@ -10,12 +10,27 @@ from __future__ import annotations
 
 import random
 import string
+import time
+import zlib
 
 import pytest
 
+from quick_actions.core.bitfield import MAX_ENUMERATION_BITS, MAX_PROBE_LENGTH, plan_bitfield_edit
 from quick_actions.core.bool_enum import BOOL_ENUM, apply_bool_display, is_bool_value, matches_bool_enum
-from quick_actions.core.display_cycle import DISPLAY_ORDER, cycle_display, next_display, prev_display
+from quick_actions.core.display_cycle import (
+    ALL_DISPLAYS,
+    DISPLAY_ORDER,
+    cycle_display,
+    display_applies,
+    next_display,
+    normalize_display,
+    parse_display_order,
+    plan_display_step,
+    prev_display,
+    render_display,
+)
 from quick_actions.core.errors import EncodingError, ParseError, QuickActionsError
+from quick_actions.core.expression import parse_int_expression
 from quick_actions.core.immediate import (
     MAX_INSTRUCTION_LENGTH,
     NOP_ENCODINGS,
@@ -35,13 +50,15 @@ from quick_actions.core.operands import (
     TOKEN_KINDS,
     TOKEN_SEPARATOR,
     Token,
+    changed_integer_value,
     edit_preserves_instruction,
+    fold_signs,
     integer_operands,
     render_with_value,
     values_equivalent,
 )
 from quick_actions.core.reader import ByteReader
-from quick_actions.core.var_nav import find_next_use
+from quick_actions.core.var_nav import KEY_MAX, KEY_MIN, Use, find_next_use, step_use
 
 ITERATIONS = 2000
 SEED = 42
@@ -137,6 +154,140 @@ def test_fuzz_literal_round_trip():
         else:
             with pytest.raises(ParseError):
                 parse_int_literal(text)
+
+
+# ------------------------------------------------- character constants and expressions
+
+PRINTABLE_ITEMS = "".join(chr(code) for code in range(0x20, 0x7F) if chr(code) not in "'\\")
+"""Characters that stand for themselves in a character constant."""
+SIMPLE_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "'": 39, "?": 63, "\\": 92}
+
+
+def random_character_item(r: random.Random, *, valid: bool) -> str:
+    """One item of a character constant; with ``valid`` false, also undefined escapes."""
+    choice = r.randrange(8 if valid else 9)
+    if choice == 0:
+        return "\\" + format(r.randrange(256), "03o")
+    if choice == 1:
+        return "\\" + format(r.randrange(64), "02o")
+    if choice == 2:
+        return "\\" + str(r.randrange(8 if valid else 10))  # \8 and \9 are not octal escapes
+    if choice == 3:
+        return "\\x" + format(r.randrange(256), r.choice(("02x", "02X")))
+    if choice == 4:
+        return "\\" + r.choice(list(SIMPLE_ESCAPES))
+    if choice == 5:
+        return r.choice("0123456789")  # digits that may extend the octal escape before them
+    if choice in (6, 7):
+        return r.choice(PRINTABLE_ITEMS)
+    return "\\q"
+
+
+def random_character_constant(r: random.Random) -> str:
+    items = "".join(random_character_item(r, valid=False) for _ in range(r.randint(0, 20)))
+    text = ("le" if r.random() < 0.3 else "") + "'" + items
+    return text + "'" if r.random() < 0.7 else text
+
+
+def reference_character_constant(text: str):
+    """The value of a well-formed character constant read as C does (octal escapes take up to
+    three digits, ``\\x`` exactly two here), or None when it is out of range."""
+    little = text.startswith("le")
+    body = text[3 if little else 1 : -1]
+    values = []
+    index = 0
+    while index < len(body):
+        if body[index] != "\\":
+            values.append(ord(body[index]))
+            index += 1
+            continue
+        escape = body[index + 1]
+        if escape in "01234567":
+            end = index + 1
+            while end < len(body) and end < index + 4 and body[end] in "01234567":
+                end += 1
+            values.append(int(body[index + 1 : end], 8))
+            index = end
+        elif escape == "x":
+            values.append(int(body[index + 2 : index + 4], 16))
+            index += 4
+        else:
+            values.append(SIMPLE_ESCAPES[escape])
+            index += 2
+    if len(values) > 8 or any(value > 0xFF for value in values):
+        return None
+    return int.from_bytes(bytes(values), "little" if little else "big")
+
+
+def test_fuzz_character_constants_against_a_reference():
+    r = rng()
+    for _ in range(ITERATIONS):
+        text = "".join(random_character_item(r, valid=True) for _ in range(r.randint(1, 8)))
+        text = ("le" if r.random() < 0.5 else "") + "'" + text + "'"
+        expected = reference_character_constant(text)
+        if expected is None:
+            with pytest.raises(ParseError):
+                parse_int_literal(text)
+            continue
+        assert parse_int_literal(text) == expected, text
+        assert parse_int_expression(text) == expected, text
+
+
+EXPRESSION_OPERATORS = ("+", "-", "*", "/", "%", "&", "|", "^", "~", "(", ")", "<<", ">>", "<", ">")
+EXPRESSION_NAMES = ("memcpy", "a", "std::vector<int>::size", "$here", "sub_401000", ".text", "add", "f00")
+
+
+def random_expression(r: random.Random) -> str:
+    parts = []
+    for _ in range(r.randint(0, 16)):
+        choice = r.randrange(10)
+        if choice < 4:
+            parts.append(r.choice(EXPRESSION_OPERATORS))
+        elif choice < 6:
+            prefix = r.choice(("", "", "0x", "0X", "0b", "0o", "0"))
+            digits = "".join(r.choice("0123456789abcdefABCDEF_") for _ in range(r.randint(0, 6)))
+            parts.append(prefix + digits)
+        elif choice == 6:
+            parts.append(r.choice(EXPRESSION_NAMES))
+        elif choice == 7:
+            name = "".join(r.choice(string.ascii_letters + "<>:?@ ") for _ in range(r.randint(0, 6)))
+            parts.append('"' + name + ('"' if r.random() < 0.8 else ""))
+        elif choice == 8:
+            parts.append(random_character_constant(r))
+        else:
+            parts.append(r.choice((" ", "\t", "  ")))
+    return "".join(parts)
+
+
+def random_numeric_expression(r: random.Random) -> str:
+    """A mostly well-formed expression without names, so that many inputs evaluate."""
+    parts = [str(r.randint(0, 1000))]
+    for _ in range(r.randint(0, 5)):
+        parts.append(r.choice(("+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>")))
+        parts.append(
+            r.choice(
+                (str(r.randint(0, 64)), hex(r.randint(0, 2**32)), f"~{r.randint(0, 9)}", f"({r.randint(1, 99)})", "'A'")
+            )
+        )
+    return " ".join(parts)
+
+
+def test_fuzz_expressions():
+    r = rng()
+    start = time.perf_counter()
+    evaluated = 0
+    for _ in range(ITERATIONS):
+        text = random_numeric_expression(r) if r.random() < 0.3 else random_expression(r)
+        data = text.encode("ascii") if r.random() < 0.1 else text
+        try:
+            value = parse_int_expression(data)
+        except QuickActionsError:  # SymbolicExpression included
+            continue
+        evaluated += 1
+        assert isinstance(value, int) and not isinstance(value, bool), text
+        assert MIN_VALUE <= value <= MAX_VALUE, text
+    assert evaluated > 50
+    assert time.perf_counter() - start < 30  # only an algorithmic regression can get near this
 
 
 # ------------------------------------------------------------------- reader
@@ -334,6 +485,119 @@ def test_fuzz_edit_verification_detects_changes():
         assert not edit_preserves_instruction(tokens, changed, 4, wrong, 4)
 
 
+def random_token_stream(r: random.Random) -> list:
+    tokens = []
+    for _ in range(r.randint(0, 12)):
+        if r.random() < 0.15:
+            tokens.append(Token("text", r.choice(("-", "+", " - ", "+ "))))  # lone signs
+        elif r.random() < 0.15:
+            tokens.append(Token(r.choice(("begin_memory", "end_memory")), r.choice(("[", "]"))))
+        else:
+            tokens.append(random_token(r))
+    return tokens
+
+
+def test_fuzz_fold_signs_and_changed_integer_value():
+    r = rng()
+    for _ in range(ITERATIONS):
+        try:
+            tokens = random_token_stream(r)
+            other = random_token_stream(r) if r.random() < 0.5 else list(tokens)
+        except ParseError:
+            continue  # the token itself was refused
+        try:
+            folded, positions = fold_signs(tokens)
+        except ParseError:
+            continue
+        assert len(positions) == len(tokens) and len(folded) <= len(tokens)
+        assert all(0 <= position < len(folded) for position in positions)
+        for index, token in enumerate(tokens):
+            if token.kind == TOKEN_INTEGER:
+                assert changed_integer_value(tokens, tokens, index) == folded[positions[index]].value
+            else:
+                assert changed_integer_value(tokens, tokens, index) is None
+        index = r.choice((r.randint(-2, 14), True, None, "1"))
+        try:
+            value = changed_integer_value(tokens, other, index)
+        except ParseError:
+            continue
+        assert value is None or (isinstance(value, int) and not isinstance(value, bool))
+
+
+# ---------------------------------------------------------------- bit fields
+
+
+def test_fuzz_plan_bitfield_edit():
+    """Synthetic encodings: a field (linear, shifted by selector bits, or a lookup table) in random bits.
+
+    The probe plays the disassembler: it refuses any change outside the field and its
+    selector bits, and refuses some encodings outright (as undecodable).  Every result
+    must probe to the new value, and the number of probes stays within the planner's bound.
+    """
+    r = rng()
+    for _ in range(ITERATIONS):
+        length = r.choice((1, 2, 3, 4, 4, 4, 6, 8, MAX_PROBE_LENGTH))
+        total = 8 * length
+        value_bits = r.choice((8, 16, 32, 64))
+        modulus = 1 << value_bits
+        mode = r.choice(("linear", "linear", "shift", "table"))
+        selectors = min(r.choice((0, 0, 1, 2, 3, 4)), total - 1)
+        widest = MAX_ENUMERATION_BITS - selectors if r.random() < 0.05 else 6
+        width = r.randint(1, max(1, min(widest, total - selectors)))
+        bits = r.sample(range(total), width + selectors)
+        field, others = bits[:width], bits[width:]
+        free = sum(1 << bit for bit in bits)
+        data = bytes(r.getrandbits(8) for _ in range(length))
+        original = int.from_bytes(data, "little")
+        scale = r.choice((1, 2, 4, r.randint(1, 9)))
+        bias = r.getrandbits(value_bits)
+        signed = r.random() < 0.5
+        table = [r.getrandbits(value_bits) for _ in range(1 << width)] if mode == "table" else []
+        refuse = r.choice((0, 5, 9))
+
+        def decode(candidate: bytes, field=field, others=others, free=free, original=original, data=data,
+                   scale=scale, bias=bias, signed=signed, table=table, refuse=refuse, mode=mode, width=width,
+                   modulus=modulus):
+            word = int.from_bytes(candidate, "little")
+            if (word ^ original) & ~free:
+                return None
+            if refuse and candidate != data and zlib.crc32(candidate) % refuse == 0:
+                return None
+            number = sum((word >> bit & 1) << index for index, bit in enumerate(field))
+            selector = sum((word >> bit & 1) << index for index, bit in enumerate(others))
+            if mode == "table":
+                return (bias + table[number] + 3 * selector) % modulus
+            if signed and number >> (width - 1):
+                number -= 1 << width
+            if mode == "shift":
+                return (bias + scale * (number << (2 * selector))) % modulus
+            return (bias + scale * number + 5 * selector) % modulus
+
+        old = decode(data)
+        if r.random() < 0.7:
+            flips = sum(r.getrandbits(1) << bit for bit in bits)
+            new = decode((original ^ flips).to_bytes(length, "little"))
+            new = new if new is not None else r.randrange(modulus)
+        else:
+            new = random_value(r)
+        calls = []
+
+        def probe(candidate: bytes, decode=decode, calls=calls):
+            calls.append(candidate)
+            return decode(candidate)
+
+        result = plan_bitfield_edit(data, old, new, probe, value_bits=value_bits)
+        assert len(calls) <= 8 * length + 15 * (8 * length + 1) + 2**MAX_ENUMERATION_BITS + 16
+        if not -(modulus >> 1) <= new < modulus:
+            assert result == ()
+            continue
+        assert len(set(result)) == len(result)
+        for candidate in result:
+            assert candidate != data and len(candidate) == length
+            decoded = decode(candidate)
+            assert decoded is not None and decoded % modulus == new % modulus
+
+
 # ------------------------------------------------------------- navigation
 
 
@@ -370,7 +634,108 @@ def test_fuzz_find_next_use_with_bad_input():
         assert result is None or result in uses
 
 
+def reference_step(uses: list, current: tuple, forward: bool, wrap: bool):
+    """``(use, position, total, wrapped)`` from a sorted, de-duplicated copy (first use of a key wins)."""
+    first: dict = {}
+    for use in uses:
+        first.setdefault(use.key, use)
+    keys = sorted(first)
+    if not keys:
+        return None
+    if forward:
+        later = [key for key in keys if key > current]
+        if later:
+            key, wrapped = later[0], False
+        elif wrap:
+            key, wrapped = keys[0], True
+        else:
+            return None
+    else:
+        earlier = [key for key in keys if key < current]
+        if earlier:
+            key, wrapped = earlier[-1], False
+        elif wrap:
+            key, wrapped = keys[-1], True
+        else:
+            return None
+    if key == current:
+        return None
+    return first[key], keys.index(key) + 1, len(keys), wrapped
+
+
+def test_fuzz_step_use_against_a_reference():
+    r = rng()
+    for _ in range(2 * ITERATIONS):
+        uses = [
+            Use((r.randint(0, 6), r.randint(0, 4)), r.randint(0, 50), r.randint(-1, 20)) for _ in range(r.randint(0, 9))
+        ]
+        if uses and r.random() < 0.3:
+            uses.append(Use(r.choice(uses).key, r.randint(0, 50)))  # another use with the same key
+        if uses and r.random() < 0.5:
+            current = r.choice(uses).key
+        else:
+            current = (r.randint(-1, 7), r.choice((KEY_MIN, KEY_MAX, r.randint(-1, 5))))
+        forward = r.random() < 0.5
+        wrap = r.random() < 0.7
+        step = step_use(uses, current, forward, wrap=wrap)
+        expected = reference_step(uses, current, forward, wrap)
+        if expected is None:
+            assert step is None, (uses, current, forward, wrap)
+        else:
+            assert step is not None and (step.use, step.position, step.total, step.wrapped) == expected
+
+
 # ---------------------------------------------------------- display and bool
+
+
+def test_fuzz_display_planning():
+    r = rng()
+    names = list(ALL_DISPLAYS) + ["Hex", " signed ", "OCTAL", "bogus", "", "default", 7, None, b"hex"]
+    for _ in range(ITERATIONS):
+        try:
+            order, ignored = parse_display_order([r.choice(names) for _ in range(r.randint(0, 20))])
+        except ParseError:
+            order, ignored = DISPLAY_ORDER, ()
+        assert order and len(set(order)) == len(order) and set(order) <= set(ALL_DISPLAYS)
+        assert len(ignored) <= 4 * len(ALL_DISPLAYS)
+        value = random_value(r)
+        size = r.choice((0, 1, 2, 4, 8, 3))
+        for display in ALL_DISPLAYS + ("default",):
+            text = render_display(display, value, size)
+            assert text is None or isinstance(text, str)
+            assert display_applies(display, value, size) == (text is not None)
+        current = r.choice(list(ALL_DISPLAYS) + [None, "default", "bogus"])
+        shown = render_display(r.choice(ALL_DISPLAYS), value, size) or "".join(
+            r.choice(string.printable) for _ in range(r.randint(0, 6))
+        )
+        enum_any = r.random() < 0.2
+        forward = r.random() < 0.5
+        step = plan_display_step(current, value, size, shown=shown, forward=forward, order=order, enum_any=enum_any)
+        if step is None:
+            continue
+        key = None if current is None else normalize_display(current)
+        on_screen = render_display(key, value, size) if key is not None else None
+        if key == "enum" and enum_any:
+            on_screen = "<enumeration>"
+        if on_screen is None:
+            on_screen = " ".join(shown.split())
+        rendered = "<enumeration>" if step == "enum" and enum_any else render_display(step, value, size)
+        assert step in order and step != key
+        assert rendered is not None and rendered != on_screen, (current, value, size, step)
+
+
+def test_fuzz_display_functions_reject_bad_arguments():
+    r = rng()
+    for _ in range(ITERATIONS):
+        value = r.choice((None, 1.5, "1", True, b"\x01"))
+        display = r.choice(ALL_DISPLAYS)
+        with pytest.raises(TypeError):
+            render_display(display, value, 4)
+        bad_order = r.choice((("hex", "nope"), "hex", (7,), ("HEX",)))
+        with pytest.raises(QuickActionsError):
+            plan_display_step(None, 1, 4, order=bad_order)
+        with pytest.raises((QuickActionsError, TypeError)):
+            render_display(r.choice(("nope", "", "hex2")), 1, 4)
 
 
 def test_fuzz_display_names():

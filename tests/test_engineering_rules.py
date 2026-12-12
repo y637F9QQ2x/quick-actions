@@ -166,7 +166,40 @@ DANGEROUS_MODULES = {
     "webbrowser",
     "asyncio",
 }
-DANGEROUS_OS = {"system", "popen", "spawnl", "spawnv", "execv", "execl", "startfile", "fork", "remove", "unlink"}
+DANGEROUS_OS = {"system", "popen", "startfile", "fork", "forkpty", "remove", "unlink"}
+DANGEROUS_OS_PREFIXES = ("spawn", "exec", "posix_spawn")
+"""Every ``os.spawn*``, ``os.exec*`` and ``os.posix_spawn*`` function."""
+
+
+def _dangerous_os_name(name: str) -> bool:
+    return name in DANGEROUS_OS or name.startswith(DANGEROUS_OS_PREFIXES)
+
+
+def _dangerous_os_uses(tree: ast.AST) -> list[str]:
+    """Every ``os.<name>(...)`` call and ``from os import <name>`` of a forbidden ``os`` function."""
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "os":
+                if _dangerous_os_name(func.attr):
+                    found.append(f"{node.lineno}: os.{func.attr}")
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "os":
+            for alias in node.names:
+                if _dangerous_os_name(alias.name):
+                    found.append(f"{node.lineno}: from os import {alias.name}")
+    return found
+
+
+def test_the_os_check_finds_every_forbidden_use():
+    snippet = "import os\nfrom os import execvp, path\nos.spawnvpe(0, 'x', [], {})\nos.posix_spawnp('x', [], {})\nos.forkpty()\n"
+    assert _dangerous_os_uses(ast.parse(snippet)) == [
+        "2: from os import execvp",
+        "3: os.spawnvpe",
+        "4: os.posix_spawnp",
+        "5: os.forkpty",
+    ]
+    assert _dangerous_os_uses(ast.parse("import os\nos.path.join('a', 'b')\nos.getcwd()\n")) == []
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
@@ -179,8 +212,7 @@ def test_no_dynamic_code_processes_network_or_telemetry(path):
             func = node.func
             if isinstance(func, ast.Name):
                 assert func.id not in DANGEROUS_CALLS, f"{_rel(path)}:{node.lineno} calls {func.id}"
-            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "os":
-                assert func.attr not in DANGEROUS_OS, f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
+    assert _dangerous_os_uses(tree) == [], f"{_rel(path)} uses forbidden os functions"
 
 
 @pytest.mark.parametrize("path", CORE_FILES, ids=_rel)
@@ -204,6 +236,35 @@ def test_core_has_no_module_level_mutable_state(path):
             assert isinstance(target, ast.Name), f"{_rel(path)}:{node.lineno}"
     for node in ast.walk(tree):
         assert not isinstance(node, (ast.Global, ast.Nonlocal)), f"{_rel(path)}:{node.lineno} uses global state"
+
+
+PACKAGE_PREFIX = "quick_actions."
+METADATA_CALLS = {"store_metadata", "query_metadata", "remove_metadata"}
+
+
+def test_settings_and_state_keys_use_the_package_name():
+    """Settings live in the group ``quick_actions`` under ``quick_actions.<setting>``; every
+    view key (persisted metadata or session data) starts with ``quick_actions.`` too."""
+    from quick_actions import plugin
+
+    assert plugin.SETTINGS_GROUP == PACKAGE_PREFIX[:-1]
+    for key, _ in plugin.SETTINGS:
+        assert key.startswith(PACKAGE_PREFIX) and key.count(".") == 1, key
+    found = 0
+    for path in PACKAGE_FILES:
+        tree = _tree(path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id.endswith("_KEY") for t in node.targets):
+                assert isinstance(node.value, ast.Constant) and str(node.value.value).startswith(PACKAGE_PREFIX), (
+                    f"{_rel(path)}:{node.lineno}"
+                )
+                found += 1
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in METADATA_CALLS:
+                key = node.args[0] if node.args else None
+                assert not isinstance(key, ast.Constant) or str(key.value).startswith(PACKAGE_PREFIX), (
+                    f"{_rel(path)}:{node.lineno}"
+                )
+    assert found >= 4
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES + TEST_FILES, ids=_rel)

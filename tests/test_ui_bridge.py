@@ -58,6 +58,38 @@ def test_view_levels(x64, view, level):
     assert cursor.instr_index == (None if level == "disassembly" else 2)
 
 
+UNNUMBERED = [
+    ("LiftedILFunctionGraph", "llil"),
+    ("MappedMediumLevelILFunctionGraph", "mlil"),
+    ("MappedMediumLevelILSSAFormFunctionGraph", "mlil"),
+]
+
+
+@pytest.mark.parametrize("graph, level", UNNUMBERED)
+def test_views_with_their_own_instruction_numbers_pass_no_index(x64, graph, level):
+    # Lifted IL and Mapped MLIL indices are not indices into function.llil / function.mlil.
+    context = ui.show(x64.bv, MOV_EAX, function=x64.func, view="mlil", instr_index=5)
+    context.frame.location.il_view_type = bn.FunctionGraphType[graph]
+    cursor = ui_bridge.capture_cursor(x64.bv, MOV_EAX)
+    assert cursor.view == level and cursor.in_il and cursor.instr_index is None
+
+
+@pytest.mark.parametrize("graph, level", UNNUMBERED)
+def test_navigation_in_views_with_their_own_numbers_goes_by_address(x64, graph, level):
+    context = ui.show(x64.bv, MOV_EAX, function=x64.func, view="mlil", instr_index=0)
+    context.frame.location.il_view_type = bn.FunctionGraphType[graph]
+    assert ui_bridge.navigate(x64.bv, adapter.NavigationTarget(MOV_RAX, level, 3)) is True
+    assert ui.frame_navigations == [] and x64.bv.navigations == [("Linear:Fake", MOV_RAX)]
+
+
+def test_numbered_il_views_keep_their_exact_index(x64):
+    for view, level in (("mlil", "mlil"), ("hlil", "hlil")):
+        ui.show(x64.bv, MOV_EAX, function=x64.func, view=view, instr_index=5)
+        assert ui_bridge.capture_cursor(x64.bv, MOV_EAX).instr_index == 5
+        assert ui_bridge.navigate(x64.bv, adapter.NavigationTarget(MOV_RAX, level, 3)) is True
+    assert ui.frame_navigations == [(x64.bv, MOV_RAX, 3)] * 2 and x64.bv.navigations == []
+
+
 def test_an_invalid_il_index_is_dropped(x64):
     ui.show(x64.bv, MOV_EAX, view="hlil")
     assert ui_bridge.capture_cursor(x64.bv, MOV_EAX).instr_index is None
@@ -172,6 +204,38 @@ def test_status_messages_from_background_threads_go_through_the_main_thread(x64,
 
     monkeypatch.setattr(bn, "execute_on_main_thread", refuse)
     assert ui_bridge.show_status("again") is False
+
+
+def test_off_the_main_thread_the_cursor_is_not_read(x64, monkeypatch):
+    # A command run from a script thread must not touch Qt objects.
+    ui.show(x64.bv, MOV_EAX, function=x64.func, view="mlil", instr_index=3, token=token())
+    calls = []
+    active = ui.UIContext.activeContext
+
+    def counting():
+        calls.append(1)
+        return active()
+
+    monkeypatch.setattr(ui.UIContext, "activeContext", staticmethod(counting))
+    assert ui_bridge.capture_cursor(x64.bv, MOV_EAX).view == "mlil" and calls == [1]
+    monkeypatch.setattr(bn, "is_main_thread", lambda: False)
+    assert ui_bridge.capture_cursor(x64.bv, MOV_EAX) == adapter.NO_CURSOR
+    assert calls == [1] and bn.main_thread_calls == []
+
+
+def test_off_the_main_thread_the_frame_is_moved_on_the_main_thread(x64, monkeypatch):
+    ui.show(x64.bv, MOV_EAX, function=x64.func, view="hlil", instr_index=0)
+    monkeypatch.setattr(bn, "is_main_thread", lambda: False)
+    assert ui_bridge.navigate(x64.bv, adapter.NavigationTarget(MOV_RAX, "hlil", 4)) is True
+    assert len(bn.main_thread_calls) == 1
+    assert ui.frame_navigations == [(x64.bv, MOV_RAX, 4)] and x64.bv.navigations == []
+
+    def refuse(func):
+        raise RuntimeError("shutting down")
+
+    monkeypatch.setattr(bn, "execute_on_main_thread_and_wait", refuse)
+    assert ui_bridge.navigate(x64.bv, adapter.NavigationTarget(MOV_RAX, "hlil", 4)) is True  # by address
+    assert len(ui.frame_navigations) == 1 and x64.bv.navigations == [("Linear:Fake", MOV_RAX)]
 
 
 def test_a_failing_thread_check_counts_as_the_main_thread(x64, monkeypatch):

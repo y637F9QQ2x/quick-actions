@@ -86,6 +86,7 @@ __all__ = [
     "functions_containing",
     "il_available",
     "instruction_site",
+    "line_positions_cached",
     "navigate_to",
     "navigate_variable_use",
     "nop_padding",
@@ -179,9 +180,14 @@ _TOKEN_KINDS = {
 _DATA_TOKENS = ("DataSymbolToken", "ExternalSymbolToken", "ImportToken")
 
 
+def _token_kind(token: Any) -> str:
+    """The core token kind of a Binary Ninja ``InstructionTextToken``, without reading its text."""
+    return _TOKEN_KINDS.get(_enum_name(getattr(token, "type", None), bn.InstructionTextTokenType), TOKEN_TEXT)
+
+
 def convert_token(token: Any) -> Token:
     """A core :class:`Token` for a Binary Ninja ``InstructionTextToken``."""
-    kind = _TOKEN_KINDS.get(_enum_name(getattr(token, "type", None), bn.InstructionTextTokenType), TOKEN_TEXT)
+    kind = _token_kind(token)
     text = getattr(token, "text", "")
     if not isinstance(text, str):
         text = str(text)
@@ -611,10 +617,12 @@ def _il_constant(bv: Any, function: Any, cursor: Cursor, address: int) -> Option
                 continue
             if expr is not None and _int_field(candidate, "il_expr_index", -1) not in (expr, _INVALID_EXPR, -1):
                 continue
-            converted = [convert_token(item) for item in tokens[: index + 1]]
-            if converted[-1].kind != TOKEN_INTEGER:
+            # Only the kinds matter here: a long string or symbol earlier on the line must not
+            # stop the constant from being found (core tokens refuse texts that long).
+            kinds = [_token_kind(item) for item in tokens[: index + 1]]
+            if kinds[-1] != TOKEN_INTEGER:
                 continue
-            operand = sum(1 for item in converted if item.kind == TOKEN_SEPARATOR)
+            operand = kinds.count(TOKEN_SEPARATOR)
             line_address = _int_field(instruction, "address", address)
             arch = _block_arch(bv, function, line_address, getattr(function, "arch", None))
             int_operand = IntOperand(index, operand, value, text, _int_field(token, "size"))
@@ -1043,12 +1051,19 @@ def edit_constant_at(
     confirm: Optional[Confirm] = None,
     cursor: Cursor = NO_CURSOR,
     note: Optional[Callable[[str], None]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+    progress: Optional[Callable[[str], None]] = None,
 ) -> EditResult:
     """Change the value of a constant in the instruction at ``address``.
 
     With the cursor on an IL constant the instruction does not have, ``note(text)`` is
     told so before anything is asked (the plugin shows it in the status bar and in the
     value prompt), and the instruction's own constants are offered instead.
+
+    Probing the bit fields can disassemble the instruction a few thousand times, so the
+    plugin runs this in a background task: ``progress(text)`` is told when the probing
+    starts, and once ``should_stop()`` is true the next probe raises :class:`Cancelled`
+    (before anything is written).
 
     The new value is stored in the instruction's existing encoding when possible: first
     in a byte-aligned field holding the value, then in a bit field found by probing the
@@ -1094,7 +1109,15 @@ def edit_constant_at(
                 kept = _write_edit(site, operand, candidate, len(candidate))
                 return EditResult(site.address, operand, new_value, site.data, candidate, EDIT_IN_PLACE, 0, kept)
     bits = 8 * (size or 8)
-    probe = lambda candidate: _decode_value(site, operand, candidate)  # noqa: E731
+
+    def probe(candidate: bytes) -> Optional[int]:
+        # Cancelled is not a ParseError, so the planner does not swallow it: it ends the search.
+        if should_stop is not None and should_stop():
+            raise Cancelled()
+        return _decode_value(site, operand, candidate)
+
+    if progress is not None:
+        progress("searching encodings")
     for candidate in plan_bitfield_edit(site.data, old_value, new_value, probe, value_bits=bits):
         if _verify(site, candidate, operand, new_value, len(candidate)):
             kept = _write_edit(site, operand, candidate, len(candidate))
@@ -1319,11 +1342,58 @@ def _same_il(a: Any, b: Any) -> bool:
         return False
 
 
-def _read_line_positions(il: Any) -> Optional[_LinePositions]:
-    """Render the HLIL text once and note where everything is; None when it cannot be read."""
+def _cache_entry_for(entry: Any, function: Any, il: Any) -> bool:
+    """True when a line cache entry describes ``il`` of ``function``."""
+    return isinstance(entry, tuple) and len(entry) == 3 and _same_function(entry[0], function) and _same_il(entry[1], il)
+
+
+def line_positions_cached(view: Any, function: Any) -> bool:
+    """True when the positions of the function's current HLIL lines are kept for ``view``.
+
+    The navigation commands can then order HLIL uses without rendering the HLIL text, so
+    they run on the UI thread; otherwise the text is read in a background task first.
+    Only the HLIL that already exists is looked at (this never generates it).
+    """
+    try:
+        memo = _recall(view, _LINE_CACHE_KEY)
+        il = getattr(function, "hlil_if_available", None)
+        if not isinstance(memo, list) or il is None:
+            return False
+        return any(_cache_entry_for(entry, function, il) for entry in memo)
+    except Exception:
+        return False
+
+
+_LINE_CHECK_INTERVAL = 1024
+"""HLIL lines read between two checks for cancellation (and progress reports)."""
+
+_STOPPED: Any = object()
+"""Returned by :func:`_read_line_positions` when ``should_stop`` ended the reading."""
+
+
+def _read_line_positions(
+    il: Any,
+    should_stop: Optional[Callable[[], bool]] = None,
+    progress: Optional[Callable[[int], None]] = None,
+) -> Any:
+    """Render the HLIL text once and note where everything is; None when it cannot be read.
+
+    Every :data:`_LINE_CHECK_INTERVAL` lines (starting with the first, which arrives
+    once the whole text has been rendered) ``should_stop()`` is asked, and the reading
+    ends with :data:`_STOPPED` when it is true; otherwise ``progress(lines read so far)``
+    is told.
+    """
     positions = _LinePositions({}, {}, {}, {})
     try:
         for number, line in enumerate(islice(il.root.lines, _MAX_IL_LINES)):
+            if number % _LINE_CHECK_INTERVAL == 0:
+                if should_stop is not None and should_stop():
+                    return _STOPPED
+                if progress is not None:
+                    try:
+                        progress(number)
+                    except Exception:
+                        pass  # a progress report must never spoil the positions
             instruction = getattr(line, "il_instruction", None)
             index = getattr(instruction, "instr_index", None)
             if _is_int(index):
@@ -1341,28 +1411,35 @@ def _read_line_positions(il: Any) -> Optional[_LinePositions]:
     return positions if positions.address_lines or positions.instr_lines else None
 
 
-def _line_positions(view: Any, function: Any, il: Any) -> Optional[_LinePositions]:
+def _line_positions(
+    view: Any,
+    function: Any,
+    il: Any,
+    *,
+    should_stop: Optional[Callable[[], bool]] = None,
+    progress: Optional[Callable[[int], None]] = None,
+) -> Optional[_LinePositions]:
     """The line positions of ``il``, rendered once per HLIL function and view.
 
-    Rendering the whole HLIL text can take a while for a large function, and the
-    navigation commands run on the UI thread when the IL exists, so the positions are
-    kept in the view's session data and reused for as long as the function's HLIL is the
-    same object (Binary Ninja makes a new one when the function is analysed again).
-    The cache keeps a reference to the HLIL it describes, so an entry can never be
-    mistaken for a newer HLIL that happens to reuse the same memory.
+    Rendering the whole HLIL text can take a while for a large function, so it is done
+    in a background task (see :func:`ensure_il`) and the positions are kept in the view's
+    session data for the :data:`LINE_CACHE_LIMIT` most recently used functions, for as
+    long as the function's HLIL is the same object (Binary Ninja makes a new one when the
+    function is analysed again).  The navigation commands then run on the UI thread
+    without rendering anything.  The cache keeps a reference to the HLIL it describes, so
+    an entry can never be mistaken for a newer HLIL that happens to reuse the same memory.
+    A reading stopped by ``should_stop`` gives None and is not kept, so the next command
+    reads the text again rather than settling for an incomplete result.
     """
     memo = _recall(view, _LINE_CACHE_KEY) if view is not None else None
     entries = memo if isinstance(memo, list) else []
     for number, entry in enumerate(entries):
-        if (
-            isinstance(entry, tuple)
-            and len(entry) == 3
-            and _same_function(entry[0], function)
-            and _same_il(entry[1], il)
-        ):
+        if _cache_entry_for(entry, function, il):
             entries.append(entries.pop(number))  # most recently used last
             return entry[2]
-    positions = _read_line_positions(il)
+    positions = _read_line_positions(il, should_stop, progress)
+    if positions is _STOPPED:
+        return None
     if view is not None:
         entries = [
             entry for entry in entries if not (isinstance(entry, tuple) and len(entry) == 3 and _same_function(entry[0], function))
@@ -1371,6 +1448,16 @@ def _line_positions(view: Any, function: Any, il: Any) -> Optional[_LinePosition
         del entries[:-LINE_CACHE_LIMIT]
         _remember(view, _LINE_CACHE_KEY, entries)
     return positions
+
+
+_UNPLACED = 1 << 64
+"""Added to the expression index of a use whose token position on its line is unknown.
+
+Such a use then sorts after every placed use of its line (token positions are small),
+and among the unplaced ones by expression index, so it can neither come before a use
+that precedes it nor share a key with one (which would drop it from the ordering).  The
+sum stays below :data:`~.core.var_nav.KEY_MAX`, so the cursor's edge keys still bracket it.
+"""
 
 
 class _Ordering:
@@ -1415,7 +1502,7 @@ class _Ordering:
         for position, token in enumerate(self.token_cache[index]):
             if getattr(token, "il_expr_index", None) == expr:
                 return position
-        return expr
+        return _UNPLACED + expr
 
     def key(self, address: int, expr: int) -> Optional[tuple[int, int]]:
         if self.mode == "lines":
@@ -1424,7 +1511,7 @@ class _Ordering:
             index = self._expr_instruction(expr)
             line = self.instr_lines.get(index) if index is not None else None
             line = line if line is not None else self.address_lines.get(address)
-            return (line, max(expr, 0)) if line is not None else None
+            return (line, _UNPLACED + max(expr, 0)) if line is not None else None
         if self.mode == "index":
             index = self._expr_instruction(expr)
             return (index, self._token_position(index, expr)) if index is not None else None
@@ -1518,13 +1605,22 @@ def il_available(function: Any, il: str = "mlil") -> bool:
         return False
 
 
-def ensure_il(function: Any, il: str = "mlil", view: Any = None) -> bool:
+def ensure_il(
+    function: Any,
+    il: str = "mlil",
+    view: Any = None,
+    *,
+    should_stop: Optional[Callable[[], bool]] = None,
+    progress: Optional[Callable[[int], None]] = None,
+) -> bool:
     """Generate the function's MLIL (or HLIL), waiting for it; False when that fails.
 
     This can take a while for a large function, so callers run it in a background task.
     With ``view``, the positions of the HLIL lines are worked out there too (and kept in
     the view's session data), so the navigation that follows never renders the HLIL text
-    on the UI thread.
+    on the UI thread.  ``should_stop`` and ``progress`` are polled and told while the HLIL
+    lines are read (see :func:`_read_line_positions`); the native rendering of the text
+    itself cannot be interrupted.
     """
     level = _il_level(il)
     try:
@@ -1534,7 +1630,7 @@ def ensure_il(function: Any, il: str = "mlil", view: Any = None) -> bool:
     if generated is None:
         return False
     if level == "hlil" and view is not None:
-        _line_positions(view, function, generated)
+        _line_positions(view, function, generated, should_stop=should_stop, progress=progress)
     return True
 
 
