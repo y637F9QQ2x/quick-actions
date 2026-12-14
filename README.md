@@ -15,8 +15,8 @@ with Python 3 and no other packages.
 
 The commands are listed under **Plugins > Quick Actions**, in the right-click menu and
 in the command palette (search for "constant" or "variable"). **Quick Actions does not
-assign any keys itself**: bind the commands you want in **Edit > Keybindings** (search
-for "Quick Actions").
+assign any keys itself**: bind the commands you want in **Edit > Keybindings**
+(**Binary Ninja > Preferences > Keybindings** on macOS; search for "Quick Actions").
 
 | Command | What it does |
 | --- | --- |
@@ -256,32 +256,58 @@ Nothing is changed when a command fails.
 
 ## Prior art
 
-Quick Actions is a small, independent helper. The ideas behind it come from tools that
-did this work long before it, and we are grateful to their authors:
+Binary Ninja and other reverse engineering tools already provide features that overlap
+with Quick Actions. They are listed here, followed by what Quick Actions adds.
 
-- **Binary Ninja** by [Vector 35](https://binary.ninja/) (commercial). Every display
-  that Quick Actions selects is one of Binary Ninja's own integer display types, and
-  Edit Constant relies on Binary Ninja's disassembler, assembler and patching API. Its
-  Patch menu (Edit current line, Convert to NOP) remains the general way to change
-  instructions; Quick Actions merely adds a few key-bindable shortcuts on top.
-- **IDA Pro** by [Hex-Rays](https://hex-rays.com/) (commercial). Its operand
-  representation commands (Edit > Operand type: hexadecimal, decimal, octal, binary,
-  character, enum member, change sign, bitwise negate, most with their own hotkey) made
-  changing how a constant reads a quick, everyday step; the display cycle here follows
-  that familiar workflow.
+- **Binary Ninja** by [Vector 35](https://binary.ninja/) (commercial). Every display that
+  Quick Actions selects is one of Binary Ninja's own integer display types, and Binary
+  Ninja 6.0 sets them itself: its **Display as** actions choose a display type directly
+  (Binary, Signed and Unsigned Decimal, Hexadecimal and Octal, Character Constant, Float,
+  Double, Enum Member and others) or toggle hex/decimal, integer sign, signedness and
+  bitwise complement (the documented `0` hotkey toggles hexadecimal and decimal), and its
+  Enum Dialog (`m`) shows a constant as a member of a matching enumeration and can create
+  a new enumeration. Its Cross References pane lists the Variable References of a
+  variable (all of its uses), and `Alt+X` and `Alt+Shift+X` (Option on macOS) navigate to
+  the next and previous cross-reference. Its **Patch** menu (Assemble..., Edit Current
+  Line, Convert to NOP and others) changes instructions. These actions, and the commands
+  of Quick Actions, can be run from the command palette and bound to a key in the
+  Keybindings view. Edit Constant relies on Binary Ninja's disassembler, assembler and
+  patching API.
+- **IDA Pro** by [Hex-Rays](https://hex-rays.com/) (commercial). Its operand type
+  commands (hexadecimal, decimal, octal, binary, character, enum member, change sign,
+  bitwise negate, most with their own hotkey) set how a constant reads, and its Alt-Up
+  and Alt-Down keys search backward and forward for the identifier selected in the
+  disassembly
+  ([Highlighting identifiers](https://docs.hex-rays.com/user-guide/disassembler/highlighting-identifiers)).
+  The display cycle and the variable navigation here follow that keyboard-driven
+  workflow.
 - **Ghidra** by the [NSA Research Directorate](https://github.com/NationalSecurityAgency/ghidra)
   (Apache-2.0). Its Convert actions show a scalar as signed or unsigned decimal or hex,
-  octal, character or binary.
+  octal, character, binary, float or double, and its Patch Instruction action edits the
+  current instruction with an assembler based on the same SLEIGH modeling as its
+  disassembler.
 - **[Keypatch](https://github.com/keystone-engine/keypatch)** by Nguyen Anh Quynh and
   Thanh Nguyen (GPL-2.0), the Keystone-based assembler plugin for IDA Pro. It
-  re-assembles an instruction and pads it with NOPs up to the next instruction
-  boundary; Edit Constant's re-assembly step follows the same idea, using Binary
-  Ninja's own assembler.
+  re-assembles an instruction and can pad it with NOPs up to the next instruction
+  boundary; Edit Constant's re-assembly step follows the same idea, using Binary Ninja's
+  own assembler.
 - **[keypatch_binja](https://github.com/lwerdna/keypatch_binja)** by lwerdna (The
-  Unlicense), a remake of Keypatch for Binary Ninja that assembles with Keystone, fills
-  ranges with instructions or bytes and searches for instructions. It is the more
-  complete tool for assembling; Quick Actions covers just the narrow case of changing
-  one constant.
+  Unlicense), listed in the Binary Ninja community catalog as "keypatch": a remake of
+  Keypatch for Binary Ninja that assembles with Keystone, fills ranges with instructions
+  or bytes, and searches for instructions or bytes with regular expressions. Edit
+  Constant's re-assembly fallback covers a narrower case (one constant of one
+  instruction) and uses Binary Ninja's own assembler.
+
+What Quick Actions adds to these: Cycle Constant Display Forward and Backward step
+through the displays named in a setting and skip any display that would not change the
+text; Display Constant as BOOL defines the `QA_BOOL` enumeration (`FALSE = 0`,
+`TRUE = 1`) when it is needed and applies it; Next and Previous Variable Use step through
+the uses of one Medium or High Level IL variable (or of a global within the current
+function) in the order the IL text reads, one use at a time and, in an IL view, with the
+cursor on the IL line of each use; and Edit Constant changes one constant of an
+instruction, keeps the existing encoding when the value fits a byte-aligned field or a
+probed bit field, and writes the bytes only after the architecture disassembles the
+result to the same instruction with only that constant changed.
 
 No code from these projects is used; this implementation follows the public
 documentation of the Binary Ninja Python API, the C language's rules for character
