@@ -38,13 +38,21 @@ _VIEW_LEVELS = {
     "HighLevelLanguageRepresentationFunctionGraph": "hlil",
 }
 _UNNUMBERED_VIEWS = frozenset(
-    {"LiftedILFunctionGraph", "MappedMediumLevelILFunctionGraph", "MappedMediumLevelILSSAFormFunctionGraph"}
+    {
+        "LiftedILFunctionGraph",
+        "LowLevelILSSAFormFunctionGraph",
+        "MediumLevelILSSAFormFunctionGraph",
+        "MappedMediumLevelILFunctionGraph",
+        "MappedMediumLevelILSSAFormFunctionGraph",
+        "HighLevelILSSAFormFunctionGraph",
+    }
 )
-"""IL views whose instruction indices are not those of ``function.llil`` / ``function.mlil``.
+"""IL views whose instruction indices are not those of ``function.llil/mlil/hlil``.
 
-Lifted IL and Mapped MLIL are IL functions of their own with their own numbering, so
-their cursor index is not passed on (the commands work from the address there) and
-navigation in them goes by address.
+Lifted IL, Mapped MLIL and the SSA forms (which add phi instructions) are IL functions
+of their own with their own numbering, so their cursor instruction and expression
+indices are not passed on (the commands work from the address there) and navigation in
+them goes by address.
 """
 _INVALID_INDEX = 0xFFFFFFFFFFFFFFFF
 
@@ -149,7 +157,10 @@ def capture_cursor(bv: Any, address: int) -> Cursor:
     except Exception:
         return NO_CURSOR
     level, index = _view_level(context)
-    return Cursor(function=function, view=level, instr_index=index, token=token, local_var=local_var)
+    own_numbers = _view_name(context) in _UNNUMBERED_VIEWS
+    return Cursor(
+        function=function, view=level, instr_index=index, token=token, local_var=local_var, own_numbers=own_numbers
+    )
 
 
 def _show_status_now(text: str, timeout_ms: int) -> bool:

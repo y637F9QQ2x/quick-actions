@@ -1084,6 +1084,89 @@ def test_aarch64_bit_field_immediates_are_edited_in_place():
         edit(program, X64_BASE, 0x10000)
 
 
+def _without_sizes(decoder):
+    # A Python-defined architecture may emit IntegerToken without a size (BN defaults it to 0).
+    def decode(data, address):
+        decoded = decoder(data, address)
+        if decoded is None:
+            return None
+        tokens, length = decoded
+        return [bn.InstructionTextToken(t.type, t.text, t.value, 0) for t in tokens], length
+
+    return decode
+
+
+def sizeless_aarch64_arch():
+    return bn.FakeArchitecture(
+        "aarch64", _without_sizes(bn.decode_aarch64), address_size=8, max_instr_length=4, nop=bytes.fromhex("1f2003d5")
+    )
+
+
+def sizeless_8bit_arch():
+    # An 8-bit target (8-bit integers, 16-bit addresses) whose decoder knows the x86 subset.
+    arch = bn.FakeArchitecture("tiny8", _without_sizes(bn.decode_x86), address_size=2, nop=b"\x90")
+    arch.default_int_size = 1
+    return arch
+
+
+def test_a_sizeless_constant_is_not_narrowed_to_one_or_two_bytes():
+    # 'mov w0, #0xff' with an unknown token size on a 64-bit architecture: -1 is not the
+    # byte 0xff of a 32-bit move, and its 16-bit field cannot hold -0x10 of one either.
+    for shown, asked in ((0xFF, -1), (0xFFFF, -1), (0x80, -0x80), (0x10, -0x10)):
+        program = make_program(movz(shown), arch=sizeless_aarch64_arch())
+        with pytest.raises(adapter.ActionError, match=r"re-assembling 'mov w0, #-0x[0-9a-f]+' failed"):
+            edit(program, X64_BASE, asked)
+        assert program.bv.writes == [] and program.read(X64_BASE, 4) == movz(shown)
+    # The register-sized readings still are the same value.
+    program = make_program(movz(0x10), arch=sizeless_aarch64_arch())
+    assert edit(program, X64_BASE, 0x10).method == adapter.EDIT_UNCHANGED
+    assert edit(program, X64_BASE, 0x1234).method == adapter.EDIT_IN_PLACE
+    assert program.read(X64_BASE, 4) == movz(0x1234)
+
+
+@pytest.mark.parametrize(
+    "code, value, method, encoding",
+    [
+        ("b010", -0x10, adapter.EDIT_IN_PLACE, "b0f0"),  # mov al, 0x10
+        ("c20200", -2, adapter.EDIT_IN_PLACE, "c2feff"),  # retn 0x2
+        ("b0ff", -1, adapter.EDIT_UNCHANGED, "b0ff"),  # mov al, 0xff
+        ("b010", 0x20, adapter.EDIT_IN_PLACE, "b020"),
+        ("c20200", 0xFFFF, adapter.EDIT_IN_PLACE, "c2ffff"),
+    ],
+)
+def test_a_sizeless_constant_takes_the_widths_of_a_narrow_architecture(code, value, method, encoding):
+    # On an 8/16-bit architecture 0xf0 and -0x10 are the same byte, and 0xfffe and -2 the same word.
+    program = make_program(bytes.fromhex(code), arch=sizeless_8bit_arch())
+    result = edit(program, X64_BASE, value)
+    assert result.method == method and result.new_bytes == bytes.fromhex(encoding)
+    assert program.read(X64_BASE, len(result.new_bytes)) == bytes.fromhex(encoding)
+    assert program.arch.assemble_calls == []
+
+
+def test_the_edit_widths_of_a_sizeless_constant_come_from_the_architecture():
+    sizeless = adapter.IntOperand(0, 0, 0x10, "0x10")
+    assert adapter._edit_widths(sizeless, sizeless_8bit_arch()) == (1, 2, 4, 8)
+    assert adapter._edit_widths(sizeless, bn.x86_arch()) == (4, 8)
+    assert adapter._edit_widths(sizeless, bn.aarch64_arch()) == (4, 8)
+
+    class Odd:
+        default_int_size = 3
+        address_size = True
+
+    class Raising:
+        @property
+        def default_int_size(self):
+            raise RuntimeError("no architecture")
+
+        address_size = 2
+
+    assert adapter._edit_widths(sizeless, object()) == (4, 8)
+    assert adapter._edit_widths(sizeless, Odd()) == (4, 8)
+    assert adapter._edit_widths(sizeless, Raising()) == (2, 4, 8)
+    sized = adapter.IntOperand(0, 0, 0x10, "0x10", size=1)
+    assert adapter._edit_widths(sized, bn.aarch64_arch()) == (1,)
+
+
 def test_aarch64_bit_field_immediates_can_still_be_reassembled(no_bit_fields):
     program = make_program(movz(0x10), arch=bn.aarch64_arch())
     program.arch.assembly["mov w0, #0x1234"] = movz(0x1234)
@@ -1414,6 +1497,17 @@ def test_write_patch_checks_the_lengths(x64):
         adapter.write_patch(x64.bv, MOV_EAX, b"\x90", b"\x90\x90")
     with pytest.raises(adapter.ActionError):
         adapter.write_patch(x64.bv, MOV_EAX, b"", b"")
+
+
+def test_bytes_changed_while_editing_are_not_overwritten(x64):
+    # Something else rewrites the instruction while the value prompt (or the probing) runs.
+    def ask_value(operand):
+        x64.bv.write(MOV_EAX, bytes.fromhex("b8aaaaaaaa"))
+        return 2
+
+    with pytest.raises(adapter.ActionError, match="changed while Edit Constant was running"):
+        adapter.edit_constant_at(x64.bv, MOV_EAX, never_choose, ask_value)
+    assert x64.read(MOV_EAX, 5) == bytes.fromhex("b8aaaaaaaa")
 
 
 # --------------------------------------------------------- variable navigation

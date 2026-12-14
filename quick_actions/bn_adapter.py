@@ -33,7 +33,7 @@ from .core.display_cycle import (
 )
 from .core.errors import ParseError, QuickActionsError, UnsupportedArchitectureError
 from .core.expression import is_hex_word
-from .core.immediate import MAX_INSTRUCTION_LENGTH, nop_pad, plan_immediate_edit, validate_edit
+from .core.immediate import MAX_INSTRUCTION_LENGTH, VALID_WIDTHS, nop_pad, plan_immediate_edit, validate_edit
 from .core.literals import format_hex
 from .core.operands import (
     MAX_TOKENS,
@@ -236,6 +236,9 @@ class Cursor:
     """The ``InstructionTextToken`` under the cursor."""
     local_var: Any = None
     """The variable of the token under the cursor (a ``CoreVariable`` or ``Variable``)."""
+    own_numbers: bool = False
+    """True in IL views numbered apart from ``function.llil/mlil/hlil`` (Lifted IL, SSA
+    forms, Mapped MLIL): their instruction and expression indices are not used."""
 
     @property
     def token_kind(self) -> str:
@@ -253,6 +256,8 @@ class Cursor:
 
     @property
     def expr_index(self) -> Optional[int]:
+        if self.own_numbers:
+            return None
         index = getattr(self.token, "il_expr_index", None)
         return index if _is_int(index) and 0 <= index < _INVALID_EXPR else None
 
@@ -925,7 +930,43 @@ def _verify(site: InstructionSite, candidate: bytes, operand: IntOperand, new_va
         return False
     if not tokens or decoded != length:
         return False
-    return edit_preserves_instruction(site.tokens, tokens, operand.token_index, new_value, operand_size(operand))
+    return any(
+        edit_preserves_instruction(site.tokens, tokens, operand.token_index, new_value, width)
+        for width in _edit_widths(operand, site.arch)
+    )
+
+
+def _arch_widths(arch: Any) -> tuple[int, ...]:
+    """The architecture's integer and address sizes (those that are 1, 2, 4 or 8 bytes)."""
+    widths = []
+    for name in ("default_int_size", "address_size"):
+        try:
+            size = getattr(arch, name, None)
+        except Exception:
+            size = None
+        if _is_int(size) and size in VALID_WIDTHS and size not in widths:
+            widths.append(size)
+    return tuple(widths)
+
+
+def _edit_widths(operand: IntOperand, arch: Any) -> tuple[int, ...]:
+    """The widths a new value is compared in.
+
+    The operand's own size when its token has one.  Otherwise the architecture's integer
+    and address sizes (4 and 8 bytes when it reports neither), and every wider width.
+    Narrower widths are not guessed: ``0xff`` and ``-1`` (or ``0x80`` and ``-0x80``) are
+    the same byte, but not the same value of a 32-bit constant, while on an 8-bit
+    architecture they are.
+    """
+    size = operand_size(operand)
+    if size:
+        return (size,)
+    native = _arch_widths(arch) or (4, 8)
+    return native + tuple(width for width in VALID_WIDTHS if width > max(native))
+
+
+def _same_edit_value(a: int, b: int, operand: IntOperand, arch: Any) -> bool:
+    return any(values_equivalent(a, b, width) for width in _edit_widths(operand, arch))
 
 
 def nop_padding(arch: Any, original: bytes, new_len: int, address: int) -> bytes:
@@ -981,13 +1022,19 @@ def _reassemble(site: InstructionSite, operand: IntOperand, new_value: int) -> t
 def write_patch(bv: Any, address: int, original: bytes, data: bytes, after: Optional[Callable[[], None]] = None) -> None:
     """Replace ``original`` at ``address`` with ``data`` in one undoable transaction.
 
-    The write is read back; a short or mismatching write is reverted.  ``after`` runs
-    inside the same transaction (it carries the display type over to the new value).
+    Nothing is written when the bytes at ``address`` are no longer ``original`` (changed
+    by something else since they were read).  The write is read back; a short or
+    mismatching write is reverted.  ``after`` runs inside the same transaction (it
+    carries the display type over to the new value).
     """
     if not validate_edit(original, data):
         raise ActionError(f"refusing to replace {len(original)} bytes with {len(data)} at {address:#x}")
     try:
         with bv.undoable_transaction():
+            if bytes(bv.read(address, len(original)) or b"") != bytes(original):
+                raise ActionError(
+                    f"the bytes at {address:#x} changed while Edit Constant was running; nothing was written"
+                )
             written = bv.write(address, data)
             if written != len(data):
                 raise ActionError(f"only {written} of {len(data)} bytes could be written at {address:#x}")
@@ -1100,7 +1147,9 @@ def edit_constant_at(
         raise ActionError("the new value must be an integer")
     size = operand_size(operand)
     old_value = operand.effective_value
-    if values_equivalent(old_value, new_value, size) or values_equivalent(operand.value, new_value, size):
+    if _same_edit_value(old_value, new_value, operand, site.arch) or _same_edit_value(
+        operand.value, new_value, operand, site.arch
+    ):
         return EditResult(site.address, operand, new_value, site.data, site.data, EDIT_UNCHANGED)
     order = _byteorder(site.arch)
     for old in dict.fromkeys((old_value, operand.value)):

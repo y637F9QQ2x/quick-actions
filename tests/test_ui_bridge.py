@@ -62,16 +62,37 @@ UNNUMBERED = [
     ("LiftedILFunctionGraph", "llil"),
     ("MappedMediumLevelILFunctionGraph", "mlil"),
     ("MappedMediumLevelILSSAFormFunctionGraph", "mlil"),
+    # SSA forms add phi instructions, so their indices are shifted from the non-SSA ones.
+    ("LowLevelILSSAFormFunctionGraph", "llil"),
+    ("MediumLevelILSSAFormFunctionGraph", "mlil"),
+    ("HighLevelILSSAFormFunctionGraph", "hlil"),
 ]
 
 
 @pytest.mark.parametrize("graph, level", UNNUMBERED)
 def test_views_with_their_own_instruction_numbers_pass_no_index(x64, graph, level):
-    # Lifted IL and Mapped MLIL indices are not indices into function.llil / function.mlil.
+    # Lifted IL, Mapped MLIL and SSA indices are not indices into function.llil/mlil/hlil.
     context = ui.show(x64.bv, MOV_EAX, function=x64.func, view="mlil", instr_index=5)
     context.frame.location.il_view_type = bn.FunctionGraphType[graph]
     cursor = ui_bridge.capture_cursor(x64.bv, MOV_EAX)
     assert cursor.view == level and cursor.in_il and cursor.instr_index is None
+
+
+@pytest.mark.parametrize("graph, level", UNNUMBERED)
+def test_views_with_their_own_numbers_pass_no_expression_index(x64, graph, level):
+    tok = token()
+    tok.il_expr_index = 4
+    context = ui.show(x64.bv, MOV_EAX, function=x64.func, view="mlil", instr_index=5, token=tok)
+    context.frame.location.il_view_type = bn.FunctionGraphType[graph]
+    cursor = ui_bridge.capture_cursor(x64.bv, MOV_EAX)
+    assert cursor.token is tok and cursor.expr_index is None
+
+
+def test_numbered_il_views_keep_the_expression_index(x64):
+    tok = token()
+    tok.il_expr_index = 4
+    ui.show(x64.bv, MOV_EAX, function=x64.func, view="mlil", instr_index=5, token=tok)
+    assert ui_bridge.capture_cursor(x64.bv, MOV_EAX).expr_index == 4
 
 
 @pytest.mark.parametrize("graph, level", UNNUMBERED)
