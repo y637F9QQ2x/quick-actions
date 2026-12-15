@@ -195,7 +195,7 @@ def test_coverage_configuration():
 def test_ci_runs_the_full_matrix_with_coverage():
     ci = _read(os.path.join(".github", "workflows", "ci.yml"))
     for needle in (
-        "os: [ubuntu-latest, windows-latest, macos-latest]",
+        "os: [ubuntu-latest, windows-latest]",
         'python-version: ["3.10", "3.11", "3.12", "3.13"]',
         "fail-fast: false",
         'python -m pip install pytest "coverage[toml]"',
