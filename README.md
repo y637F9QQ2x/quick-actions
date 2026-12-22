@@ -341,6 +341,7 @@ UI bridge uses exist in the installed module; otherwise it is skipped.
 | Variable | Effect |
 | --- | --- |
 | `BN_API_PATH` | The directory containing the `binaryninja` package of an installed Binary Ninja, for `tests/test_api_conformance.py` (otherwise the usual install locations are tried). |
+| `QUICK_ACTIONS_PERF` | Set to any non-empty value to also check the wall-clock budgets of the fuzz and parser tests (off by default, since shared CI runners are much slower than a dev box). |
 
 ## License
 

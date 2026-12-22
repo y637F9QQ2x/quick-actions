@@ -1821,6 +1821,33 @@ def test_long_hlil_texts_are_checked_for_cancellation_while_they_are_read(x64, m
     assert adapter._read_line_positions(x64.func.hlil_if_available, progress=broken_progress) is not None
 
 
+def test_hlil_texts_past_the_line_cap_are_reported(x64, monkeypatch):
+    monkeypatch.setattr(adapter, "_MAX_IL_LINES", 4)
+
+    class Root:
+        def __init__(self, count):
+            self.count = count
+
+        @property
+        def lines(self):
+            for number in range(self.count):
+                yield bn.FakeDisassemblyTextLine([], X64_BASE + number, None)
+
+    class IL:
+        def __init__(self, count):
+            self.root = Root(count)
+
+    positions = adapter._read_line_positions(IL(4))
+    assert positions is not None and len(positions.address_lines) == 4
+    assert bn.logs("warn") == []  # exactly at the cap: nothing was left out
+    positions = adapter._read_line_positions(IL(9))
+    assert positions is not None and len(positions.address_lines) == 4
+    assert bn.logs("warn") == [
+        "the HLIL text has more than 4 lines; only the first 4 are read,"
+        " and the uses of a variable used on later lines are followed in address order"
+    ]
+
+
 def test_uses_without_a_token_position_sort_after_the_placed_ones_mlil(x64):
     # Two uses of v on one MLIL line: expression 3 on token position 2, expression 2 on no
     # token.  Ordering the unplaced one by its raw id (2) would give both the key (0, 2),
@@ -1951,6 +1978,31 @@ def test_global_data_variables_are_followed_within_the_function(x64):
     token = bn.InstructionTextToken(T.DataSymbolToken, "g_count", 0x403000)
     cursor = adapter.Cursor(x64.func, "disassembly", token=token)
     assert go(x64, JMP, cursor=cursor).target == MOV_EAX
+
+
+def test_references_from_other_functions_never_hide_the_uses_in_this_one(x64, monkeypatch):
+    # The cap counts the uses in the followed function only: references from other
+    # functions listed first must not push the in-function ones past it.
+    monkeypatch.setattr(adapter, "_MAX_DATA_USES", 3)
+    x64.bv.add_data_var(0x403000, "g_count")
+    other = x64.bv.add_function(0x500000, 0x10)
+    for _ in range(10):
+        x64.bv.add_code_ref(other, 0x500000, 0x403000)
+    for source in (MOV_EAX, MOV_MEM, JMP):
+        x64.bv.add_code_ref(x64.func, source, 0x403000)
+    result = go(x64, MOV_EAX)
+    assert (result.variable, result.target, result.total) == ("g_count", MOV_MEM, 3)
+    assert bn.logs("warn") == []
+
+
+def test_global_uses_past_the_cap_are_reported(x64, monkeypatch):
+    monkeypatch.setattr(adapter, "_MAX_DATA_USES", 2)
+    x64.bv.add_data_var(0x403000, "g_count")
+    for source in (MOV_EAX, MOV_MEM, JMP):
+        x64.bv.add_code_ref(x64.func, source, 0x403000)
+    result = go(x64, MOV_EAX)
+    assert (result.target, result.total) == (MOV_MEM, 2)
+    assert bn.logs("warn") == ["g_count has at least 3 uses in this function; only the first 2 are followed"]
 
 
 def test_globals_are_offered_next_to_local_variables(x64, variables):

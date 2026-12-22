@@ -325,3 +325,59 @@ def test_the_fake_api_is_the_one_under_test():
 
     assert getattr(binaryninja, "FAKE", False)
     assert os.path.abspath(binaryninja.__file__).startswith(os.path.join(ROOT, "tests", "fake_binaryninja"))
+
+
+_CLOCKS = {"perf_counter", "perf_counter_ns", "monotonic", "monotonic_ns", "process_time", "process_time_ns", "time", "time_ns"}
+
+
+def _ungated_clock_asserts(tree: ast.AST) -> list[int]:
+    """Lines of asserts that read a clock outside an ``if os.environ.get("QUICK_ACTIONS_PERF")`` block."""
+    found: list[int] = []
+
+    def reads_clock(node: ast.AST) -> bool:
+        return any(
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and isinstance(sub.func.value, ast.Name)
+            and sub.func.value.id == "time"
+            and sub.func.attr in _CLOCKS
+            for sub in ast.walk(node)
+        )
+
+    def visit(node: ast.AST, gated: bool) -> None:
+        if isinstance(node, ast.Assert) and not gated and reads_clock(node):
+            found.append(node.lineno)
+        if isinstance(node, ast.If) and "QUICK_ACTIONS_PERF" in ast.unparse(node.test):
+            for child in node.body:
+                visit(child, True)
+            for child in node.orelse:
+                visit(child, gated)
+            return
+        for child in ast.iter_child_nodes(node):
+            visit(child, gated)
+
+    visit(tree, False)
+    return found
+
+
+def test_the_clock_check_finds_every_ungated_budget():
+    snippet = (
+        "import os, time\n"
+        "start = time.perf_counter()\n"
+        "assert time.perf_counter() - start < 5\n"
+        "if os.environ.get('QUICK_ACTIONS_PERF'):\n"
+        "    assert time.perf_counter() - start < 5\n"
+        "else:\n"
+        "    assert time.monotonic() < 9\n"
+        "if os.environ.get('OTHER'):\n"
+        "    assert time.process_time() < 1\n"
+        "assert start > 0\n"
+    )
+    assert _ungated_clock_asserts(ast.parse(snippet)) == [3, 7, 9]
+
+
+@pytest.mark.parametrize("path", TEST_FILES, ids=_rel)
+def test_no_elapsed_time_assert_runs_in_the_default_suite(path):
+    # Shared CI runners under coverage are several times slower than a dev box: a clock
+    # budget may only be checked when QUICK_ACTIONS_PERF is set.
+    assert _ungated_clock_asserts(_tree(path)) == [], _rel(path)

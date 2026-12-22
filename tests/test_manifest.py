@@ -70,7 +70,7 @@ def test_types(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.fullmatch(version)
-    assert version == "1.0.3" == __version__
+    assert version == "1.0.4" == __version__
 
 
 def test_name(manifest):
@@ -203,6 +203,7 @@ def test_ci_runs_the_full_matrix_with_coverage():
         "python -m coverage report",
     ):
         assert needle in ci, needle
+    assert "macos" not in ci.lower()
     release = _read(os.path.join(".github", "workflows", "release.yml"))
     assert "Vector35/plugin_actions@v1" in release
 

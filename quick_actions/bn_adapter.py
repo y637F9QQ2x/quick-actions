@@ -111,6 +111,8 @@ _VARIABLE_MEMORY_KEY = "quick_actions.variable"
 _INVALID_EXPR = 0xFFFFFFFFFFFFFFFF
 _MAX_IL_LINES = 100_000
 """Most HLIL lines read to order the uses of a variable."""
+_MAX_DATA_USES = 100_000
+"""Most uses of a global data variable in one function that the navigation follows."""
 
 Chooser = Callable[[str, Sequence[str]], Optional[int]]
 """``choose(prompt, labels)`` returns the index of the picked label, or None."""
@@ -1356,14 +1358,21 @@ def _data_variables_at(bv: Any, function: Any, address: int) -> list[_DataVariab
 
 def _data_references(bv: Any, function: Any, data: _DataVariable) -> list[tuple[int, int]]:
     try:
-        refs = list(islice(bv.get_code_refs(data.address) or (), 100_000))
+        in_function = (
+            (ref.address, -1)
+            for ref in bv.get_code_refs(data.address) or ()
+            if _is_int(getattr(ref, "address", None)) and _same_function(getattr(ref, "function", None), function)
+        )
+        refs = list(islice(in_function, _MAX_DATA_USES + 1))
     except Exception as exc:
         raise ActionError(f"the references to {data.name} are not available: {exc}") from None
-    return [
-        (ref.address, -1)
-        for ref in refs
-        if _is_int(getattr(ref, "address", None)) and _same_function(getattr(ref, "function", None), function)
-    ]
+    if len(refs) > _MAX_DATA_USES:
+        del refs[_MAX_DATA_USES:]
+        log_warn(
+            f"{data.name} has at least {_MAX_DATA_USES + 1} uses in this function;"
+            f" only the first {_MAX_DATA_USES} are followed"
+        )
+    return refs
 
 
 @dataclass(frozen=True)
@@ -1433,8 +1442,12 @@ def _read_line_positions(
     is told.
     """
     positions = _LinePositions({}, {}, {}, {})
+    truncated = False
     try:
-        for number, line in enumerate(islice(il.root.lines, _MAX_IL_LINES)):
+        for number, line in enumerate(islice(il.root.lines, _MAX_IL_LINES + 1)):
+            if number == _MAX_IL_LINES:
+                truncated = True
+                break
             if number % _LINE_CHECK_INTERVAL == 0:
                 if should_stop is not None and should_stop():
                     return _STOPPED
@@ -1457,6 +1470,11 @@ def _read_line_positions(
                     positions.expr_positions.setdefault(expr, (number, position))
     except Exception:
         return None
+    if truncated:
+        log_warn(
+            f"the HLIL text has more than {_MAX_IL_LINES} lines; only the first {_MAX_IL_LINES} are read,"
+            " and the uses of a variable used on later lines are followed in address order"
+        )
     return positions if positions.address_lines or positions.instr_lines else None
 
 

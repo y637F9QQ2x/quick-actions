@@ -31,6 +31,7 @@ __all__ = (
     "DEFAULT_DISPLAY",
     "DISPLAY_LABELS",
     "DISPLAY_ORDER",
+    "MAX_DISPLAY_ORDER_ENTRIES",
     "bn_display_type_name",
     "char_bytes",
     "cycle_display",
@@ -151,17 +152,22 @@ def normalize_display(name: str) -> Optional[str]:
     return key if key in ALL_DISPLAYS else None
 
 
+MAX_DISPLAY_ORDER_ENTRIES = 4 * len(ALL_DISPLAYS)
+"""How many entries of a display-cycle setting :func:`parse_display_order` reads; callers warn about the rest."""
+
+
 def parse_display_order(names: Iterable[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """A cycle from user-supplied display names: ``(cycle, ignored)``.
 
     Names are normalised; unknown names, non-strings and repeats are left out and
-    returned in ``ignored`` (repeats are not reported).  An empty cycle raises
+    returned in ``ignored`` (repeats are not reported).  Only the first
+    :data:`MAX_DISPLAY_ORDER_ENTRIES` entries are read.  An empty cycle raises
     :class:`ParseError`.
     """
     if isinstance(names, (str, bytes, bytearray)):
         raise ParseError("a display cycle is a list of display names, not one string")
     try:
-        items = list(islice(names, 4 * len(ALL_DISPLAYS)))
+        items = list(islice(names, MAX_DISPLAY_ORDER_ENTRIES))
     except TypeError:
         raise ParseError(f"a display cycle is a list of display names, not {type(names).__name__}") from None
     order: list[str] = []

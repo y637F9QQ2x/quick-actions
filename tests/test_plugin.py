@@ -11,7 +11,7 @@ from qa_testkit import ADD_ESP, CALL, JMP, MOV_EAX, MOV_MEM, MOV_RAX, NOP, PUSH_
 
 from quick_actions import bn_adapter as adapter
 from quick_actions import plugin
-from quick_actions.core.display_cycle import DISPLAY_ORDER
+from quick_actions.core.display_cycle import DISPLAY_ORDER, MAX_DISPLAY_ORDER_ENTRIES
 
 NAMES = [
     "Cycle Constant Display Forward",
@@ -169,6 +169,26 @@ def test_a_cycle_setting_with_unknown_names_warns_and_uses_the_rest(commands, x6
     run(commands, "Cycle Constant Display Forward", x64, ADD_ESP)
     assert bn.logs("warn") == ["the setting quick_actions.displayCycle has unknown displays, which are ignored: bogus"]
     assert bn.logs("info") == ["0x401005: 0x10 is now shown as signed decimal"]
+
+
+def test_cycle_setting_entries_past_the_cap_are_reported(commands, x64):
+    # 60 unknown names and then a known one: the known one is past the cap, and the
+    # warning must say so instead of only claiming the setting names no display.
+    names = ["bogus"] * MAX_DISPLAY_ORDER_ENTRIES + ["hex"]
+    bn.Settings().set_string_list("quick_actions.displayCycle", names)
+    assert plugin._display_order() == DISPLAY_ORDER
+    assert bn.logs("warn")[0] == (
+        f"the setting quick_actions.displayCycle has {MAX_DISPLAY_ORDER_ENTRIES + 1} entries; only the first"
+        f" {MAX_DISPLAY_ORDER_ENTRIES} are read and the other 1 are ignored"
+    )
+    assert "names no known display" in bn.logs("warn")[1]
+
+
+def test_cycle_setting_at_the_cap_is_read_whole(commands, x64):
+    names = ["bogus"] * (MAX_DISPLAY_ORDER_ENTRIES - 1) + ["hex"]
+    bn.Settings().set_string_list("quick_actions.displayCycle", names)
+    assert plugin._display_order() == ("hex",)
+    assert not bn.logs("warn", contains="entries; only the first")
 
 
 def test_an_unusable_cycle_setting_falls_back_to_the_default(commands, x64, monkeypatch):

@@ -13,6 +13,7 @@ from quick_actions.core.display_cycle import (
     DEFAULT_DISPLAY,
     DISPLAY_LABELS,
     DISPLAY_ORDER,
+    MAX_DISPLAY_ORDER_ENTRIES,
     bn_display_type_name,
     char_bytes,
     cycle_display,
@@ -438,6 +439,14 @@ def test_parse_display_order_is_bounded():
     assert len(ignored) == 4 * len(ALL_DISPLAYS) - 1 and all(len(name) == 32 for name in ignored)
     with pytest.raises(ParseError):
         parse_display_order(["x"] * 10_000 + ["hex"])  # only the first entries are read
+
+
+def test_parse_display_order_reads_exactly_its_documented_cap():
+    assert MAX_DISPLAY_ORDER_ENTRIES == 4 * len(ALL_DISPLAYS)
+    names = ["x"] * (MAX_DISPLAY_ORDER_ENTRIES - 1) + ["hex"]
+    assert parse_display_order(names) == (("hex",), ("x",) * (MAX_DISPLAY_ORDER_ENTRIES - 1))
+    with pytest.raises(ParseError):
+        parse_display_order(["x"] * MAX_DISPLAY_ORDER_ENTRIES + ["hex"])
 
 
 def test_parse_display_order_never_reads_past_its_cap():

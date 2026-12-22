@@ -31,7 +31,7 @@ import binaryninja as bn
 from . import bn_adapter as adapter
 from . import ui_bridge
 from .core.bool_enum import BOOL_ENUM_TYPE_NAME, apply_bool_display
-from .core.display_cycle import DISPLAY_ORDER, describe_display, parse_display_order
+from .core.display_cycle import DISPLAY_ORDER, MAX_DISPLAY_ORDER_ENTRIES, describe_display, parse_display_order
 from .core.errors import ParseError, QuickActionsError
 from .core.expression import SymbolicExpression, parse_int_expression
 from .core.literals import format_hex
@@ -250,6 +250,15 @@ def _display_order() -> tuple[str, ...]:
         names = bn.Settings().get_string_list(SETTING_DISPLAY_CYCLE)
     except Exception:
         return DISPLAY_ORDER
+    try:
+        count = len(names)
+    except TypeError:
+        count = 0
+    if count > MAX_DISPLAY_ORDER_ENTRIES:
+        adapter.log_warn(
+            f"the setting {SETTING_DISPLAY_CYCLE} has {count} entries; only the first"
+            f" {MAX_DISPLAY_ORDER_ENTRIES} are read and the other {count - MAX_DISPLAY_ORDER_ENTRIES} are ignored"
+        )
     try:
         order, ignored = parse_display_order(names)
     except ParseError:
