@@ -21,6 +21,7 @@ from quick_actions.core.immediate import (
     NOP_ENCODINGS,
     VALID_WIDTHS,
     ImmediateField,
+    changed_span,
     decode_immediate,
     encode_immediate,
     encodes_value,
@@ -533,3 +534,26 @@ def test_validate_edit_with_a_released_memoryview():
     view = memoryview(b"\x90")
     view.release()
     assert validate_edit(view, b"\x90") is False
+
+
+# ------------------------------------------------------------- changed bytes
+
+
+@pytest.mark.parametrize(
+    "old, new, span",
+    [
+        ("c745f810000000", "c745f810000000", None),
+        ("c745f810000000", "c745f820000000", (3, 1)),
+        ("b801000000", "b878563412", (1, 4)),
+        ("b801000000", "b901000001", (0, 5)),
+        ("90", "c3", (0, 1)),
+    ],
+)
+def test_changed_span_covers_every_difference(old, new, span):
+    assert changed_span(bytes.fromhex(old), bytes.fromhex(new)) == span
+
+
+@pytest.mark.parametrize("old, new", [(b"", b""), (b"\x90", b"\x90\x90"), (b"\x90", "x")])
+def test_changed_span_needs_equally_long_bytes(old, new):
+    with pytest.raises(EncodingError):
+        changed_span(old, new)

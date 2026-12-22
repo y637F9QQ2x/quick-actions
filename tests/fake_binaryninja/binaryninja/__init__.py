@@ -726,6 +726,22 @@ class ReferenceSource:
     address: int
 
 
+class FakeDataVariable:
+    """``binaryninja.binaryview.DataVariable``: ``address``, ``type`` (with ``width``) and ``len()``."""
+
+    def __init__(self, view: Any, address: int, type: Type) -> None:
+        self.view = view
+        self.address = address
+        self.type = type
+
+    def __len__(self) -> int:
+        return self.type.width
+
+    def __repr__(self) -> str:
+        return f"<var {self.address:#x}: {self.type}>"
+
+
+
 @dataclass(frozen=True)
 class ConstantReference:
     value: int
@@ -1400,6 +1416,9 @@ class FakeBinaryView:
         self.session_data: dict[str, Any] = {}
         self.relocations: set[int] = set()
         self.data_vars: set[int] = set()
+        self.data_var_widths: dict[int, int] = {}
+        self.code_ref_queries: list[tuple[int, Optional[int], Optional[int]]] = []
+        """Every ``get_code_refs`` call as (address, length, max_items)."""
         self.code_refs: list[tuple[FakeFunction, int, int]] = []
         self.expressions: dict[str, int] = {}
         self.parsed_expressions: list[tuple[str, int]] = []
@@ -1524,23 +1543,45 @@ class FakeBinaryView:
 
     # -- references and data variables ---------------------------------------------
 
-    def add_data_var(self, addr: int, name: Optional[str] = None) -> None:
-        """Test hook: define a data variable (and a symbol when ``name`` is given)."""
+    def add_data_var(self, addr: int, name: Optional[str] = None, width: int = 1) -> None:
+        """Test hook: define a data variable of ``width`` bytes (and a symbol when ``name`` is given)."""
         self.data_vars.add(addr)
+        self.data_var_widths[addr] = width
         if name:
             self.define_user_symbol(Symbol(SymbolType.DataSymbol, addr, name))
 
     def add_code_ref(self, function: FakeFunction, source: int, target: int) -> None:
-        """Test hook: the instruction at ``source`` in ``function`` references ``target``."""
-        self.code_refs.append((function, source, target))
+        """Test hook: the instruction at ``source`` in ``function`` references ``target``.
 
-    def get_data_var_at(self, addr: int) -> Any:
-        return ("data-var", addr) if addr in self.data_vars else None
+        Binary Ninja analyses a function again when its references change, so the
+        function's IL objects are renewed (as :meth:`FakeFunction.reanalyze` does).
+        """
+        self.code_refs.append((function, source, target))
+        function.reanalyze()
+
+    def _data_var(self, addr: int) -> Optional[FakeDataVariable]:
+        if addr not in self.data_vars:
+            return None
+        width = self.data_var_widths.get(addr, 1)
+        type_class = TypeClass.IntegerTypeClass if width <= 8 else TypeClass.StructureTypeClass
+        return FakeDataVariable(self, addr, Type(type_class, width))
+
+    def get_data_var_at(self, addr: int) -> Optional[FakeDataVariable]:
+        return self._data_var(addr)
+
+    def get_previous_data_var_before(self, addr: int) -> Optional[FakeDataVariable]:
+        earlier = [start for start in self.data_vars if start < addr]
+        return self._data_var(max(earlier)) if earlier else None
 
     def get_code_refs(self, addr: int, length: Optional[int] = None, max_items: Optional[int] = None) -> Iterator[ReferenceSource]:
+        self.code_ref_queries.append((addr, length, max_items))
         end = addr + (length or 1)
+        count = 0
         for function, source, target in self.code_refs:
             if addr <= target < end:
+                if max_items is not None and count >= max_items:
+                    return
+                count += 1
                 yield ReferenceSource(function, function.arch, source)
 
     def get_code_refs_from(self, addr: int, func: Any = None, arch: Any = None, length: Optional[int] = None) -> list[int]:

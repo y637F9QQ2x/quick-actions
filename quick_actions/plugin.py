@@ -562,7 +562,9 @@ def _navigate_on_main_thread(bv: Any, target: adapter.NavigationTarget) -> bool:
 
 
 def _report_navigation(result: adapter.NavigationResult) -> None:
-    where = f"use {result.position} of {result.total}" if result.position else f"{result.total} uses"
+    # When uses were left out (see the log), the total is only a lower bound.
+    total = f"at least {result.total + 1}" if result.truncated else f"{result.total}"
+    where = f"use {result.position} of {total}" if result.position else f"{total} uses"
     wrapped = " (wrapped around)" if result.wrapped else ""
     _report(f"{result.variable}: {where} at {result.target:#x}{wrapped}")
 
@@ -660,16 +662,24 @@ def _go_to_use(bv: Any, address: int, forward: bool, title: str, cursor: adapter
     wrap = _setting_bool(SETTING_WRAP_NAVIGATION, True)
     il = _navigation_il(cursor)
     function = adapter.function_at(bv, address, cursor)
+    variable = None
     if _il_ready(bv, function, il):
-        result = adapter.navigate_variable_use(
-            bv, address, _choose, forward=forward, wrap=wrap, il=il, navigate=ui_bridge.navigate, cursor=cursor
-        )
-        _report_navigation(result)
-        return
+        try:
+            result = adapter.navigate_variable_use(
+                bv, address, _choose, forward=forward, wrap=wrap, il=il, navigate=ui_bridge.navigate, cursor=cursor,
+                quick=True,
+            )
+        except adapter.DeferredLookup as deferred:
+            # A global referenced from many places: its references are read in the background.
+            variable = deferred.variable
+        else:
+            _report_navigation(result)
+            return
 
     def navigate() -> None:
         result = adapter.navigate_variable_use(
-            bv, address, _choose, forward=forward, wrap=wrap, il=il, navigate=_navigate_on_main_thread, cursor=cursor
+            bv, address, _choose, forward=forward, wrap=wrap, il=il, navigate=_navigate_on_main_thread, cursor=cursor,
+            variable=variable,
         )
         _report_navigation(result)
 

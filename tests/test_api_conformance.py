@@ -135,6 +135,7 @@ FUNCTIONS: list[tuple[str, str, Any]] = [
     ("binaryview", "BinaryView.get_code_refs", fake.FakeBinaryView.get_code_refs),
     ("binaryview", "BinaryView.get_code_refs_from", fake.FakeBinaryView.get_code_refs_from),
     ("binaryview", "BinaryView.get_data_var_at", fake.FakeBinaryView.get_data_var_at),
+    ("binaryview", "BinaryView.get_previous_data_var_before", fake.FakeBinaryView.get_previous_data_var_before),
     ("binaryview", "BinaryView.get_type_name_by_id", fake.FakeBinaryView.get_type_name_by_id),
     ("binaryview", "BinaryView.navigate", fake.FakeBinaryView.navigate),
     ("binaryview", "BinaryView.undoable_transaction", fake.FakeBinaryView.undoable_transaction),

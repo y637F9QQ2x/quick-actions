@@ -33,7 +33,15 @@ from .core.display_cycle import (
 )
 from .core.errors import ParseError, QuickActionsError, UnsupportedArchitectureError
 from .core.expression import is_hex_word
-from .core.immediate import MAX_INSTRUCTION_LENGTH, VALID_WIDTHS, nop_pad, plan_immediate_edit, validate_edit
+from .core.immediate import (
+    MAX_INSTRUCTION_LENGTH,
+    VALID_WIDTHS,
+    changed_span,
+    find_immediate_fields,
+    nop_pad,
+    plan_immediate_edit,
+    validate_edit,
+)
 from .core.literals import format_hex
 from .core.operands import (
     MAX_TOKENS,
@@ -65,6 +73,7 @@ __all__ = [
     "ActionError",
     "Cancelled",
     "Cursor",
+    "DeferredLookup",
     "DisplayChange",
     "EditResult",
     "InstructionSite",
@@ -1021,25 +1030,39 @@ def _reassemble(site: InstructionSite, operand: IntOperand, new_value: int) -> t
     return candidate, len(padding), text
 
 
-def write_patch(bv: Any, address: int, original: bytes, data: bytes, after: Optional[Callable[[], None]] = None) -> None:
+def write_patch(
+    bv: Any,
+    address: int,
+    original: bytes,
+    data: bytes,
+    after: Optional[Callable[[], None]] = None,
+    *,
+    span: Optional[tuple[int, int]] = None,
+) -> None:
     """Replace ``original`` at ``address`` with ``data`` in one undoable transaction.
 
     Nothing is written when the bytes at ``address`` are no longer ``original`` (changed
     by something else since they were read).  The write is read back; a short or
     mismatching write is reverted.  ``after`` runs inside the same transaction (it
-    carries the display type over to the new value).
+    carries the display type over to the new value).  With ``span`` (``(offset,
+    length)`` inside ``data``) only those bytes are written, for an instruction whose
+    other bytes are relocated; the whole of ``original`` is still checked first and the
+    whole of ``data`` read back.
     """
     if not validate_edit(original, data):
         raise ActionError(f"refusing to replace {len(original)} bytes with {len(data)} at {address:#x}")
+    offset, length = (0, len(data)) if span is None else span
+    if not (_is_int(offset) and _is_int(length) and 0 <= offset and 0 < length and offset + length <= len(data)):
+        raise ActionError(f"refusing to write {length} bytes at offset {offset} of a {len(data)}-byte patch")
     try:
         with bv.undoable_transaction():
             if bytes(bv.read(address, len(original)) or b"") != bytes(original):
                 raise ActionError(
                     f"the bytes at {address:#x} changed while Edit Constant was running; nothing was written"
                 )
-            written = bv.write(address, data)
-            if written != len(data):
-                raise ActionError(f"only {written} of {len(data)} bytes could be written at {address:#x}")
+            written = bv.write(address + offset, bytes(data[offset : offset + length]))
+            if written != length:
+                raise ActionError(f"only {written} of {length} bytes could be written at {address + offset:#x}")
             if bytes(bv.read(address, len(data)) or b"") != data:
                 raise ActionError(f"the bytes at {address:#x} did not change as written")
             if after is not None:
@@ -1084,10 +1107,57 @@ def _carry_display(site: InstructionSite, operand: IntOperand, new_token: Option
     return carry
 
 
-def _write_edit(site: InstructionSite, operand: IntOperand, candidate: bytes, code_length: int) -> Optional[str]:
+def _write_edit(
+    site: InstructionSite,
+    operand: IntOperand,
+    candidate: bytes,
+    code_length: int,
+    span: Optional[tuple[int, int]] = None,
+) -> Optional[str]:
     carry = _carry_display(site, operand, _new_token(site, operand, candidate, code_length))
-    write_patch(site.view, site.address, site.data, candidate, carry)
+    write_patch(site.view, site.address, site.data, candidate, carry, span=span)
     return carry.kept[0]  # type: ignore[attr-defined]
+
+
+def _relocation_message(site: InstructionSite) -> str:
+    return (
+        f"a relocation covers the instruction at {site.address:#x}; Binary Ninja does not write over "
+        "relocated bytes, so its constants cannot be edited"
+    )
+
+
+def _operand_clear_of_relocations(site: InstructionSite, operand: IntOperand) -> bool:
+    """True when a byte-aligned field holding the operand is free of relocations.
+
+    A constant whose bytes cannot be located (one stored in a bit field, or whose field
+    is relocated) counts as relocated, so it is refused before a value is asked for.
+    """
+    order = _byteorder(site.arch)
+    fields = set()
+    for value in dict.fromkeys((operand.effective_value, operand.value)):
+        try:
+            fields.update(find_immediate_fields(site.data, value, byteorder=order))
+        except QuickActionsError:
+            continue
+    return any(not relocation_in(site.view, site.address + item.offset, item.width) for item in fields)
+
+
+def _write_span(site: InstructionSite, candidate: bytes, relocated: bool) -> Optional[tuple[int, int]]:
+    """The bytes of ``candidate`` to write: all of them (None) unless the instruction is relocated.
+
+    In a relocated instruction only the run of changed bytes is written, and it must not
+    touch a relocation; :class:`_RelocatedBytes` is raised when it does.
+    """
+    if not relocated:
+        return None
+    span = changed_span(site.data, candidate)
+    if span is None or relocation_in(site.view, site.address + span[0], span[1]):
+        raise _RelocatedBytes()
+    return span
+
+
+class _RelocatedBytes(Exception):
+    """A candidate encoding would change relocated bytes."""
 
 
 def edit_constant_at(
@@ -1126,11 +1196,9 @@ def edit_constant_at(
     site = instruction_site(bv, address, function)
     if not site.operands:
         raise ActionError(f"the instruction at {site.address:#x} has no integer constant")
-    if relocation_in(bv, site.address, site.length):
-        raise ActionError(
-            f"a relocation covers the instruction at {site.address:#x}; Binary Ninja does not write over "
-            "relocated bytes, so its constants cannot be edited"
-        )
+    relocated = relocation_in(bv, site.address, site.length)
+    if relocated and not any(_operand_clear_of_relocations(site, operand) for operand in site.operands):
+        raise ActionError(_relocation_message(site))
     options = site.operands
     il_note = ""
     if cursor.token_kind == "integer" and cursor.in_il and not _token_matches(site, options, cursor.token):
@@ -1144,6 +1212,11 @@ def edit_constant_at(
             note(il_note)
         cursor = Cursor(cursor.function, cursor.view)
     operand = _choose_operand(site, choose, "edit", options, cursor=cursor, note=il_note)
+    if relocated and not _operand_clear_of_relocations(site, operand):
+        raise ActionError(
+            f"a relocation covers the constant {operand.display_text} of the instruction at {site.address:#x}; "
+            "Binary Ninja does not write over relocated bytes, so it cannot be edited"
+        )
     new_value = ask_value(operand)
     if not _is_int(new_value):
         raise ActionError("the new value must be an integer")
@@ -1154,10 +1227,16 @@ def edit_constant_at(
     ):
         return EditResult(site.address, operand, new_value, site.data, site.data, EDIT_UNCHANGED)
     order = _byteorder(site.arch)
+    blocked = False
     for old in dict.fromkeys((old_value, operand.value)):
         for candidate in plan_immediate_edit(site.data, old, new_value, byteorder=order):
             if _verify(site, candidate, operand, new_value, len(candidate)):
-                kept = _write_edit(site, operand, candidate, len(candidate))
+                try:
+                    span = _write_span(site, candidate, relocated)
+                except _RelocatedBytes:
+                    blocked = True
+                    continue
+                kept = _write_edit(site, operand, candidate, len(candidate), span)
                 return EditResult(site.address, operand, new_value, site.data, candidate, EDIT_IN_PLACE, 0, kept)
     bits = 8 * (size or 8)
 
@@ -1171,12 +1250,27 @@ def edit_constant_at(
         progress("searching encodings")
     for candidate in plan_bitfield_edit(site.data, old_value, new_value, probe, value_bits=bits):
         if _verify(site, candidate, operand, new_value, len(candidate)):
-            kept = _write_edit(site, operand, candidate, len(candidate))
+            try:
+                span = _write_span(site, candidate, relocated)
+            except _RelocatedBytes:
+                blocked = True
+                continue
+            kept = _write_edit(site, operand, candidate, len(candidate), span)
             return EditResult(site.address, operand, new_value, site.data, candidate, EDIT_IN_PLACE, 0, kept)
+    if blocked:
+        raise ActionError(
+            f"storing {format_hex(new_value)} would change relocated bytes of the instruction at {site.address:#x}; "
+            "Binary Ninja does not write over relocated bytes, so nothing was changed"
+        )
     if not allow_reassembly:
         raise ActionError(
             f"{format_hex(new_value)} does not fit the encoding of the instruction at {site.address:#x} "
             "(re-assembly is turned off in the settings)"
+        )
+    if relocated:
+        raise ActionError(
+            f"{format_hex(new_value)} does not fit the encoding of the instruction at {site.address:#x}, and a "
+            "relocation covers the instruction, so it is not re-assembled; nothing was changed"
         )
     candidate, padding, text = _reassemble(site, operand, new_value)
     if confirm is not None and not confirm(site, candidate, padding, text):
@@ -1255,6 +1349,22 @@ class NavigationResult:
     total: int
     wrapped: bool = False
     """True when the step went past the last use to the first one (or the other way)."""
+    truncated: bool = False
+    """True when the variable has more uses than are followed: ``total`` is then a lower bound."""
+
+
+class DeferredLookup(Exception):
+    """The uses of a heavily referenced global data variable are not known yet.
+
+    Raised only when navigation is asked to stay quick (on the UI thread): collecting
+    them reads every code reference to the variable in the whole file, which is left
+    to a background task.  ``variable`` is the variable that was picked, so the task
+    follows it without asking again.
+    """
+
+    def __init__(self, variable: Any) -> None:
+        super().__init__(f"the uses of {variable_name(variable)} are looked up in the background")
+        self.variable = variable
 
 
 def _il_level(il: str) -> str:
@@ -1290,6 +1400,8 @@ class _DataVariable:
 
     address: int
     name: str
+    width: int = 1
+    """Size of the variable's type in bytes (at least 1): uses of any of its bytes count."""
 
 
 def variables_at(function: Any, address: int, il: str = "mlil") -> list[Any]:
@@ -1334,12 +1446,47 @@ def _data_name(bv: Any, address: int) -> str:
     return name if isinstance(name, str) and name else f"data_{address:x}"
 
 
+_MAX_DATA_WIDTH = 1 << 20
+"""Most bytes of one global data variable whose references are looked up (1 MiB)."""
+_MAX_DATA_CANDIDATES = 64
+"""Most global data variables offered for one instruction."""
+_DATA_REF_QUICK_LIMIT = 4096
+"""Code references to a global (in the whole file) that are read on the UI thread; more go to a task."""
+_DATA_REF_CACHE_KEY = "quick_actions.data_refs"
+DATA_REF_CACHE_LIMIT = 16
+"""Global data variables per view whose in-function uses are kept; the least recently used go first."""
+
+
+def _data_width(found: Any) -> int:
+    """The size of a data variable's type in bytes, or 0 when it is unknown."""
+    try:
+        width = getattr(getattr(found, "type", None), "width", None)
+    except Exception:
+        return 0
+    return width if _is_int(width) and width > 0 else 0
+
+
 def _data_variable(bv: Any, address: int) -> Optional[_DataVariable]:
+    """The global data variable starting at ``address``, else the one whose bytes contain it.
+
+    The second covers a field of a structure (``g_ctx+0x18``): Binary Ninja only finds a
+    data variable at its start.
+    """
     try:
         found = bv.get_data_var_at(address)
     except Exception:
         found = None
-    return None if found is None else _DataVariable(address, _data_name(bv, address))
+    if found is not None:
+        return _DataVariable(address, _data_name(bv, address), max(1, _data_width(found)))
+    try:
+        found = bv.get_previous_data_var_before(address)
+        start = getattr(found, "address", None)
+    except Exception:
+        return None
+    width = _data_width(found)
+    if found is None or not _is_int(start) or not width or not start <= address < start + width:
+        return None
+    return _DataVariable(start, _data_name(bv, start), width)
 
 
 def _data_variables_at(bv: Any, function: Any, address: int) -> list[_DataVariable]:
@@ -1347,32 +1494,119 @@ def _data_variables_at(bv: Any, function: Any, address: int) -> list[_DataVariab
         targets = list(bv.get_code_refs_from(address, function) or ())
     except Exception:
         return []
-    found = []
-    for target in targets[:64]:
-        if _is_int(target):
-            data = _data_variable(bv, target)
-            if data is not None and data not in found:
-                found.append(data)
+    found: list[_DataVariable] = []
+    for target in targets:
+        if not _is_int(target):
+            continue
+        data = _data_variable(bv, target)
+        if data is None or data in found:
+            continue
+        if len(found) == _MAX_DATA_CANDIDATES:
+            log_warn(
+                f"the instruction at {address:#x} references at least {_MAX_DATA_CANDIDATES + 1} global data"
+                f" variables; only the first {_MAX_DATA_CANDIDATES} are offered"
+            )
+            break
+        found.append(data)
     return found
 
 
-def _data_references(bv: Any, function: Any, data: _DataVariable) -> list[tuple[int, int]]:
+def _analysis_identity(function: Any) -> Any:
+    """An object that stays the same while the function is not analysed again (its MLIL), or None."""
     try:
-        in_function = (
-            (ref.address, -1)
-            for ref in bv.get_code_refs(data.address) or ()
-            if _is_int(getattr(ref, "address", None)) and _same_function(getattr(ref, "function", None), function)
+        return getattr(function, "mlil_if_available", None)
+    except Exception:
+        return None
+
+
+def _cached_data_refs(bv: Any, function: Any, identity: Any, data: _DataVariable) -> Any:
+    memo = _recall(bv, _DATA_REF_CACHE_KEY)
+    if identity is None or not isinstance(memo, list):
+        return None
+    for number, entry in enumerate(memo):
+        if (
+            isinstance(entry, tuple)
+            and len(entry) == 5
+            and entry[2] == (data.address, data.width)
+            and _same_function(entry[0], function)
+            and _same_il(entry[1], identity)
+        ):
+            memo.append(memo.pop(number))  # most recently used last
+            return entry[3], entry[4]
+    return None
+
+
+def _store_data_refs(
+    bv: Any, function: Any, identity: Any, data: _DataVariable, refs: list[tuple[int, int]], truncated: bool
+) -> None:
+    if identity is None:
+        return
+    memo = _recall(bv, _DATA_REF_CACHE_KEY)
+    entries = [
+        entry
+        for entry in (memo if isinstance(memo, list) else [])
+        if not (
+            isinstance(entry, tuple)
+            and len(entry) == 5
+            and entry[2] == (data.address, data.width)
+            and _same_function(entry[0], function)
         )
-        refs = list(islice(in_function, _MAX_DATA_USES + 1))
+    ]
+    entries.append((function, identity, (data.address, data.width), tuple(refs), truncated))
+    del entries[:-DATA_REF_CACHE_LIMIT]
+    _remember(bv, _DATA_REF_CACHE_KEY, entries)
+
+
+def _data_references(
+    bv: Any, function: Any, data: _DataVariable, *, quick: bool = False
+) -> tuple[list[tuple[int, int]], bool]:
+    """The uses of ``data`` in ``function`` (as ``(address, -1)``) and whether more were left out.
+
+    Binary Ninja hands over the code references to the variable from the whole file, so
+    the result is kept per function, variable and analysis in the view's session data
+    (for the :data:`DATA_REF_CACHE_LIMIT` most recently used).  Uncached, at most
+    :data:`_DATA_REF_QUICK_LIMIT` references are read first; with ``quick`` a variable
+    that has more raises :class:`DeferredLookup` instead of reading them all.
+    """
+    identity = _analysis_identity(function)
+    cached = _cached_data_refs(bv, function, identity, data)
+    if cached is not None:
+        return list(cached[0]), cached[1]
+    width = min(data.width, _MAX_DATA_WIDTH)
+    if width < data.width:
+        log_warn(
+            f"{data.name} is {data.width} bytes long; only the references to its first {_MAX_DATA_WIDTH}"
+            " bytes are followed"
+        )
+    try:
+        first = bv.get_code_refs(data.address, length=width, max_items=_DATA_REF_QUICK_LIMIT + 1)
+        refs = list(islice(first or (), _DATA_REF_QUICK_LIMIT + 1))
+        if len(refs) > _DATA_REF_QUICK_LIMIT:
+            if quick:
+                raise DeferredLookup(data)
+            refs = bv.get_code_refs(data.address, length=width) or ()
+        seen: set[int] = set()
+        in_function = []
+        for ref in refs:
+            address = getattr(ref, "address", None)
+            if _is_int(address) and address not in seen and _same_function(getattr(ref, "function", None), function):
+                seen.add(address)
+                in_function.append((address, -1))
+                if len(in_function) > _MAX_DATA_USES:
+                    break
+    except DeferredLookup:
+        raise
     except Exception as exc:
         raise ActionError(f"the references to {data.name} are not available: {exc}") from None
-    if len(refs) > _MAX_DATA_USES:
-        del refs[_MAX_DATA_USES:]
+    truncated = len(in_function) > _MAX_DATA_USES
+    if truncated:
+        del in_function[_MAX_DATA_USES:]
         log_warn(
             f"{data.name} has at least {_MAX_DATA_USES + 1} uses in this function;"
             f" only the first {_MAX_DATA_USES} are followed"
         )
-    return refs
+    _store_data_refs(bv, function, identity, data, in_function, truncated)
+    return in_function, truncated
 
 
 @dataclass(frozen=True)
@@ -1717,23 +1951,36 @@ class _Followed:
     name: str
     uses: list[Use] = field(default_factory=list)
     ordering: Optional[_Ordering] = None
+    truncated: bool = False
 
 
 def _follow(
-    bv: Any, address: int, choose: Chooser, level: str, cursor: Cursor, *, force_prompt: bool = False
+    bv: Any,
+    address: int,
+    choose: Chooser,
+    level: str,
+    cursor: Cursor,
+    *,
+    force_prompt: bool = False,
+    variable: Any = None,
+    quick: bool = False,
 ) -> _Followed:
     function = function_at(bv, address, cursor)
     label = level.upper()
-    var = None if force_prompt else _cursor_variable(bv, function, cursor)
+    var = variable if variable is not None else None if force_prompt else _cursor_variable(bv, function, cursor)
     if var is None:
         candidates = _candidates(bv, function, address, level, label)
         if not candidates:
             raise ActionError(f"no {label} variable or global data variable is used at {address:#x}")
         var = _pick_variable(bv, function, address, candidates, choose, force_prompt=force_prompt)
     name = variable_name(var)
+    truncated = False
     try:
-        refs = _data_references(bv, function, var) if isinstance(var, _DataVariable) else _references(function, var, level)
-    except ActionError:
+        if isinstance(var, _DataVariable):
+            refs, truncated = _data_references(bv, function, var, quick=quick)
+        else:
+            refs = _references(function, var, level)
+    except (ActionError, DeferredLookup):
         raise
     except Exception as exc:
         raise ActionError(f"the {label} uses of {name} are not available: {exc}") from None
@@ -1744,7 +1991,7 @@ def _follow(
     if uses is None:
         ordering = _Ordering(function, level, by_address=True)
         uses = _positions(ordering, refs) or []
-    return _Followed(function, var, name, uses, ordering)
+    return _Followed(function, var, name, uses, ordering, truncated)
 
 
 def _current_key(followed: _Followed, bv: Any, address: int, cursor: Cursor, forward: bool) -> tuple[int, ...]:
@@ -1782,20 +2029,23 @@ def navigate_variable_use(
     il: str = "mlil",
     navigate: Optional[Navigator] = None,
     cursor: Cursor = NO_CURSOR,
+    variable: Any = None,
+    quick: bool = False,
 ) -> NavigationResult:
     """Move the cursor to the next (or previous) use of the variable at ``address``.
 
-    The variable is the one under the cursor when the UI says so.  Otherwise the
-    variables (and global data variables) the IL references at ``address`` are
-    offered; the one followed last time is kept only while the cursor is still where
-    the last step put it.  Uses are ordered as the IL text reads, and several uses at
-    one address are visited one by one.  ``navigate(bv, target)`` moves the cursor
-    (default :func:`navigate_to`); a background task passes one that runs on the main
-    thread.
+    The variable is ``variable`` when given, else the one under the cursor when the UI
+    says so.  Otherwise the variables (and global data variables) the IL references at
+    ``address`` are offered; the one followed last time is kept only while the cursor is
+    still where the last step put it.  Uses are ordered as the IL text reads, and several
+    uses at one address are visited one by one.  ``navigate(bv, target)`` moves the
+    cursor (default :func:`navigate_to`); a background task passes one that runs on the
+    main thread.  With ``quick``, a global data variable whose uses are not known yet and
+    that has many references in the file raises :class:`DeferredLookup`.
     """
     level = _il_level(il)
     label = level.upper()
-    followed = _follow(bv, address, choose, level, cursor)
+    followed = _follow(bv, address, choose, level, cursor, variable=variable, quick=quick)
     current = _current_key(followed, bv, address, cursor, forward)
     step = step_use(followed.uses, current, forward, wrap=wrap)
     if step is not None and step.total == 1 and step.use.key[0] == current[0]:
@@ -1815,7 +2065,9 @@ def navigate_variable_use(
     target = NavigationTarget(use.address, level, followed.ordering.instruction(use))
     if not (navigate or navigate_to)(bv, target):
         raise ActionError(f"could not navigate to {use.address:#x}")
-    return NavigationResult(followed.name, address, use.address, step.position, step.total, step.wrapped)
+    return NavigationResult(
+        followed.name, address, use.address, step.position, step.total, step.wrapped, followed.truncated
+    )
 
 
 def choose_variable_at(bv: Any, address: int, choose: Chooser, *, il: str = "mlil", cursor: Cursor = NO_CURSOR) -> tuple[str, int]:

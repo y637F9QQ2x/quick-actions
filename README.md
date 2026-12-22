@@ -175,8 +175,12 @@ change its sign, `[rbp-0x8]` becoming `[rbp+0x20]`):
 The write, and moving the constant's display type to the new value (a constant shown
 as signed decimal stays signed decimal; `QA_BOOL` is kept only for 0 and 1), are a
 single undo step, and the bytes are read back afterwards; a short or mismatching write
-is reverted. An instruction covered by a relocation is refused with a message before
-you are asked for a value, because Binary Ninja does not write over relocated bytes.
+is reverted. Binary Ninja does not write over relocated bytes, so a constant whose own
+bytes a relocation covers is refused with a message before you are asked for a value.
+In an instruction whose other bytes are relocated (an absolute address operand in
+32-bit x86 code, such as `mov dword [g_flag], 0x1`), the constant can still be edited:
+only the bytes that change are written, and an edit that would change relocated bytes,
+or need re-assembly, is refused.
 Edit Constant changes the disassembly instruction: in an IL view, the constant under
 the cursor is used when the instruction has it. When it exists only in the IL, the
 status bar and the top of the prompt say so ("Note: 0x2a exists only in the MLIL; Edit
@@ -198,6 +202,9 @@ views, Medium Level IL everywhere else. The variable is the one under the cursor
 the cursor is not on a variable, the variables (and global data variables) referenced
 at the cursor are offered, and the one followed last time is kept while the cursor is
 where the last step put it. **Choose Variable to Follow...** switches to another one.
+A global data variable of a structure or array type is followed through all of its
+bytes, so an access to one of its fields (`g_ctx+0x18`) counts as a use of it, and a
+cursor on such a field follows the whole variable.
 
 Uses are visited in the order the IL text reads: in High Level IL that follows the
 structured statements rather than addresses. Several uses at one address (`x = x + 1`)
@@ -212,9 +219,12 @@ Level IL, the first press in a function (and the first after Binary Ninja analys
 again) also works out the positions of its lines in such a task, because that renders
 the function's whole text. The positions are kept for the 8 most recently used
 functions of each file until the function is analysed again, so repeated presses do not
-render the text each time. While such a task runs for a file, further presses in that
-file are ignored with a message; the task can be cancelled, and then the cursor does
-not move.
+render the text each time. A global data variable referenced from more than 4,096
+places in the file is looked up in such a task too, the first time it is followed in a
+function; its uses in the function are then kept for the 16 most recently followed
+globals of each file until the function is analysed again. While such a task runs for
+a file, further presses in that file are ignored with a message; the task can be
+cancelled, and then the cursor does not move.
 
 ### Feedback
 
@@ -250,6 +260,10 @@ Nothing is changed when a command fails.
   at most 12 bits.
 - High Level IL ordering reads at most 100,000 lines of a function, and the line
   positions are kept for 8 functions per file.
+- Navigation follows at most 100,000 uses of one global data variable in a function
+  (the status bar then shows the count as "at least"), looks up references to at most
+  the first 1 MiB of a global data variable, and offers at most 64 global data
+  variables for one instruction. Each limit that applies is noted in the log.
 - Lifted IL and Mapped Medium Level IL views number their instructions differently
   from Low and Medium Level IL, so there the commands work from the address of the
   cursor line and navigation goes to an address rather than to an exact IL line.

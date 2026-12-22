@@ -1100,3 +1100,61 @@ def test_every_log_message_uses_the_plugin_logger(commands, x64):
     run(commands, "Cycle Constant Display Forward", x64, MOV_EAX)
     run(commands, "Cycle Constant Display Forward", x64, NOP)
     assert bn.log_messages and {logger for _, logger, _ in bn.log_messages} == {"Quick Actions"}
+
+
+# ------------------------------------------------- heavily referenced globals
+
+
+def _heavy_global(program, monkeypatch, other_refs=3):
+    monkeypatch.setattr(adapter, "_DATA_REF_QUICK_LIMIT", 2)
+    program.bv.add_data_var(0x403000, "g_cookie")
+    for source in (MOV_EAX, MOV_MEM, JMP):
+        program.bv.add_code_ref(program.func, source, 0x403000)
+    other = program.bv.add_function(0x500000, 0x10)
+    for _ in range(other_refs):
+        program.bv.add_code_ref(other, 0x500000, 0x403000)
+
+
+def test_a_heavily_referenced_global_is_looked_up_in_a_background_task(commands, x64, monkeypatch):
+    _heavy_global(x64, monkeypatch)
+    run(commands, "Next Variable Use", x64, MOV_EAX)
+    (task,) = bn.BackgroundTaskThread.started
+    assert task.finished
+    assert x64.bv.navigations == [("Linear:Fake", MOV_MEM)] and len(bn.main_thread_calls) == 1
+    assert bn.logs("info") == ["g_cookie: use 2 of 3 at 0x401008"]
+    run(commands, "Next Variable Use", x64, MOV_MEM)  # the uses are known now: no second task
+    assert len(bn.BackgroundTaskThread.started) == 1
+    assert x64.bv.navigations[-1] == ("Linear:Fake", JMP)
+
+
+def test_the_background_lookup_follows_the_variable_picked_once(commands, x64, monkeypatch):
+    _heavy_global(x64, monkeypatch)
+    x64.func.add_variable("rax_1", [MOV_EAX, MOV_RAX])
+    bn.queue_answers("get_choice_input", 1)
+    run(commands, "Next Variable Use", x64, MOV_EAX)
+    assert len([call for call in bn.interaction_calls if call[0] == "get_choice_input"]) == 1
+    assert bn.logs("info") == ["g_cookie: use 2 of 3 at 0x401008"]
+
+
+def test_a_lightly_referenced_global_needs_no_background_task(commands, x64, monkeypatch):
+    _heavy_global(x64, monkeypatch, other_refs=0)
+    monkeypatch.setattr(adapter, "_DATA_REF_QUICK_LIMIT", 3)
+    run(commands, "Next Variable Use", x64, MOV_EAX)
+    assert bn.BackgroundTaskThread.started == []
+    assert bn.logs("info") == ["g_cookie: use 2 of 3 at 0x401008"]
+
+
+def test_a_count_past_the_cap_is_reported_as_a_lower_bound(commands, x64, monkeypatch):
+    monkeypatch.setattr(adapter, "_MAX_DATA_USES", 2)
+    x64.bv.add_data_var(0x403000, "g_count")
+    for source in (MOV_EAX, MOV_MEM, JMP):
+        x64.bv.add_code_ref(x64.func, source, 0x403000)
+    run(commands, "Next Variable Use", x64, MOV_EAX)
+    assert bn.logs("info") == ["g_count: use 2 of at least 3 at 0x401008"]
+    monkeypatch.setattr(
+        adapter,
+        "navigate_variable_use",
+        lambda *args, **kwargs: adapter.NavigationResult("x", 1, 2, None, 4, truncated=True),
+    )
+    run(commands, "Next Variable Use", x64, MOV_EAX)
+    assert bn.logs("info")[-1] == "x: at least 5 uses at 0x2"

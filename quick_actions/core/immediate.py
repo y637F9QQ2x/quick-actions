@@ -22,6 +22,7 @@ __all__ = (
     "VALID_WIDTHS",
     "ImmediateField",
     "NopEncoding",
+    "changed_span",
     "decode_immediate",
     "encode_immediate",
     "encodes_value",
@@ -267,6 +268,20 @@ def plan_immediate_edit(
         if patched != original and patched not in candidates:
             candidates.append(patched)
     return tuple(candidates)
+
+
+def changed_span(old_bytes: bytes, new_bytes: bytes) -> Optional[tuple[int, int]]:
+    """``(offset, length)`` of the smallest run of bytes covering every difference.
+
+    ``None`` when the two are equal.  Both must be equally long (see :func:`validate_edit`).
+    """
+    if not validate_edit(old_bytes, new_bytes):
+        raise EncodingError("the old and new bytes must be non-empty and equally long")
+    old, new = bytes(old_bytes), bytes(new_bytes)
+    differing = [index for index in range(len(old)) if old[index] != new[index]]
+    if not differing:
+        return None
+    return differing[0], differing[-1] - differing[0] + 1
 
 
 def validate_edit(old_bytes: bytes, new_bytes: bytes) -> bool:

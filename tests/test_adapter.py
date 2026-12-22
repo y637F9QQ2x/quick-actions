@@ -2242,3 +2242,347 @@ def test_the_enumeration_memory_is_bounded(x64):
     x64.func.set_int_display_type(ADD_ESP, 0x10, 1, D.EnumerationDisplayType, x64.arch, mode)
     adapter.cycle_display_at(x64.bv, ADD_ESP, never_choose)
     assert x64.bv.session_data["quick_actions.enums"] == {(ADD_ESP, 0x10, 1): mode}
+
+
+# ------------------------------------------------- relocations next to the constant
+
+MOV_DISP_IMM = bytes.fromhex("c745f810000000")  # mov dword [rbp-0x8], 0x10
+MOV_SAME = bytes.fromhex("c7451010000000")  # mov dword [rbp+0x10], 0x10
+
+
+def test_a_constant_beside_a_relocated_field_is_edited(x64):
+    # A 32-bit PE: the address operand is relocated, the immediate after it is not.
+    x64.bv.relocations = {MOV_MEM + 2}
+    prompts = Prompts(choices=[1], values=[0x20])
+    result = adapter.edit_constant_at(x64.bv, MOV_MEM, prompts.choose, prompts.ask_value)
+    assert result.method == adapter.EDIT_IN_PLACE and result.new_bytes == bytes.fromhex("c745f820000000")
+    assert x64.bv.writes == [(MOV_MEM + 3, b"\x20")]  # only the changed byte
+    assert x64.read(MOV_MEM, 7) == bytes.fromhex("c745f820000000")
+    x64.bv.undo()
+    assert x64.read(MOV_MEM, 7) == MOV_DISP_IMM
+
+
+def test_a_relocated_constant_is_refused_before_asking_for_a_value(x64):
+    x64.bv.relocations = {MOV_MEM + 2}
+    prompts = Prompts(choices=[0])
+    with pytest.raises(adapter.ActionError, match="a relocation covers the constant -0x8 of the instruction at 0x401008"):
+        adapter.edit_constant_at(x64.bv, MOV_MEM, prompts.choose, prompts.ask_value)
+    assert prompts.value_prompts == [] and x64.bv.writes == []
+
+
+def test_an_instruction_with_every_constant_relocated_is_refused_before_choosing(x64):
+    x64.bv.relocations = {MOV_MEM + 2, MOV_MEM + 3}
+    with pytest.raises(adapter.ActionError, match="a relocation covers the instruction at 0x401008"):
+        adapter.edit_constant_at(x64.bv, MOV_MEM, never_choose, Prompts().ask_value)
+    assert x64.bv.writes == []
+
+
+def test_a_constant_in_no_located_field_counts_as_relocated(x64):
+    # The target of a jmp is stored PC-relative: no byte field holds it, so a relocation
+    # anywhere in the instruction refuses it as before.
+    x64.bv.relocations = {JMP}
+    with pytest.raises(adapter.ActionError, match="a relocation covers the instruction at 0x401020"):
+        adapter.edit_constant_at(x64.bv, JMP, never_choose, Prompts().ask_value)
+
+
+def test_an_edit_that_would_change_relocated_bytes_is_refused(monkeypatch):
+    # The displacement and the immediate both read 0x10; the relocated displacement is
+    # the only field that decodes as the edited operand.
+    program = make_program(MOV_SAME + b"\xc3")
+    program.bv.relocations = {X64_BASE + 2}
+    prompts = Prompts(choices=[0], values=[0x20])
+    with pytest.raises(adapter.ActionError, match="would change relocated bytes of the instruction at 0x401000"):
+        adapter.edit_constant_at(program.bv, X64_BASE, prompts.choose, prompts.ask_value)
+    assert program.bv.writes == [] and program.read(X64_BASE, 7) == MOV_SAME
+
+
+def test_a_relocated_instruction_is_never_reassembled(x64):
+    x64.bv.relocations = {ADD_ESP}
+    x64.arch.assembly["add esp, 0x80"] = bytes.fromhex("81c480000000")
+    with pytest.raises(adapter.ActionError, match="a relocation covers the instruction, so it is not re-assembled"):
+        edit(x64, ADD_ESP, 0x80)
+    assert x64.arch.assemble_calls == [] and x64.bv.writes == []
+
+
+def test_the_reassembly_setting_is_reported_first_for_a_relocated_instruction(x64):
+    x64.bv.relocations = {ADD_ESP}
+    with pytest.raises(adapter.ActionError, match="turned off in the settings"):
+        edit(x64, ADD_ESP, 0x80, allow_reassembly=False)
+
+
+def test_write_patch_writes_only_the_given_span(x64):
+    adapter.write_patch(x64.bv, MOV_EAX, bytes.fromhex("b801000000"), bytes.fromhex("b802000000"), span=(1, 1))
+    assert x64.bv.writes == [(MOV_EAX + 1, b"\x02")]
+
+
+@pytest.mark.parametrize("span", [(0, 0), (-1, 2), (4, 2), (0, 6), (1.0, 1), (None, 1)])
+def test_write_patch_refuses_a_span_outside_the_patch(x64, span):
+    with pytest.raises(adapter.ActionError, match="refusing to write"):
+        adapter.write_patch(x64.bv, MOV_EAX, bytes.fromhex("b801000000"), bytes.fromhex("b802000000"), span=span)
+    assert x64.bv.writes == []
+
+
+def test_a_short_span_write_is_reverted(x64):
+    x64.bv.relocations = {MOV_MEM + 2}
+    x64.bv.write_limit = 0
+    prompts = Prompts(choices=[1], values=[0x1234])
+    with pytest.raises(adapter.ActionError, match="only 0 of 2 bytes could be written at 0x40100b"):
+        adapter.edit_constant_at(x64.bv, MOV_MEM, prompts.choose, prompts.ask_value)
+    assert x64.read(MOV_MEM, 7) == MOV_DISP_IMM
+
+
+# ------------------------------------------------- global data: cache, fields, caps
+
+
+def _global_uses(program, name="g_count", width=1, targets=(0x403000, 0x403000, 0x403000)):
+    program.bv.add_data_var(0x403000, name, width)
+    for source, target in zip((MOV_EAX, MOV_MEM, JMP), targets):
+        program.bv.add_code_ref(program.func, source, target)
+
+
+def test_global_uses_are_looked_up_once_per_analysis(x64):
+    _global_uses(x64)
+    assert go(x64, MOV_EAX).target == MOV_MEM
+    assert go(x64, MOV_MEM).target == JMP
+    assert len(x64.bv.code_ref_queries) == 1
+    x64.func.reanalyze()
+    assert go(x64, JMP).target == MOV_EAX
+    assert len(x64.bv.code_ref_queries) == 2
+
+
+def test_a_new_reference_is_seen_after_the_function_is_analysed_again(x64):
+    _global_uses(x64)
+    assert go(x64, MOV_EAX).total == 3
+    x64.bv.add_code_ref(x64.func, NOP, 0x403000)
+    assert go(x64, MOV_EAX).total == 4
+
+
+def test_global_uses_are_not_cached_without_an_analysis_identity(x64, monkeypatch):
+    monkeypatch.setattr(adapter, "_analysis_identity", lambda function: None)
+    _global_uses(x64)
+    go(x64, MOV_EAX)
+    go(x64, MOV_MEM)
+    assert len(x64.bv.code_ref_queries) == 2
+    assert "quick_actions.data_refs" not in x64.bv.session_data
+
+
+def test_the_analysis_identity_of_an_odd_function():
+    class Odd:
+        @property
+        def mlil_if_available(self):
+            raise RuntimeError("closed")
+
+    assert adapter._analysis_identity(Odd()) is None
+    assert adapter._analysis_identity(object()) is None
+
+
+def test_the_global_use_cache_keeps_the_most_recent_variables(x64, monkeypatch):
+    monkeypatch.setattr(adapter, "DATA_REF_CACHE_LIMIT", 1)
+    x64.bv.add_data_var(0x403000, "g_a")
+    x64.bv.add_data_var(0x403100, "g_b")
+    for source in (MOV_EAX, JMP):
+        x64.bv.add_code_ref(x64.func, source, 0x403000)
+        x64.bv.add_code_ref(x64.func, source, 0x403100)
+    prompts = Prompts(choices=[0, 1, 0])
+    assert go(x64, MOV_EAX, prompts.choose).variable == "g_a"
+    x64.bv.session_data.pop("quick_actions.variable")
+    assert go(x64, MOV_EAX, prompts.choose).variable == "g_b"
+    (entry,) = x64.bv.session_data["quick_actions.data_refs"]
+    assert entry[2] == (0x403100, 1)
+    x64.bv.session_data.pop("quick_actions.variable")
+    assert go(x64, MOV_EAX, prompts.choose).variable == "g_a"
+    assert len(x64.bv.code_ref_queries) == 3
+
+
+def test_a_cached_entry_is_found_among_others(x64):
+    x64.bv.add_data_var(0x403000, "g_a")
+    x64.bv.add_data_var(0x403100, "g_b")
+    for source in (MOV_EAX, JMP):
+        x64.bv.add_code_ref(x64.func, source, 0x403000)
+        x64.bv.add_code_ref(x64.func, source, 0x403100)
+    x64.bv.session_data["quick_actions.data_refs"] = ["junk"]
+    for name in ("g_a", "g_b"):
+        token = bn.InstructionTextToken(T.DataSymbolToken, name, 0x403000 if name == "g_a" else 0x403100)
+        go(x64, MOV_EAX, cursor=adapter.Cursor(x64.func, token=token))
+    token = bn.InstructionTextToken(T.DataSymbolToken, "g_a", 0x403000)
+    go(x64, MOV_EAX, cursor=adapter.Cursor(x64.func, token=token))
+    assert len(x64.bv.code_ref_queries) == 2
+    assert [entry[2] for entry in x64.bv.session_data["quick_actions.data_refs"][-2:]] == [(0x403100, 1), (0x403000, 1)]
+
+
+def test_a_heavily_referenced_global_is_deferred_when_quick(x64, monkeypatch):
+    monkeypatch.setattr(adapter, "_DATA_REF_QUICK_LIMIT", 2)
+    _global_uses(x64)
+    other = x64.bv.add_function(0x500000, 0x10)
+    for _ in range(3):
+        x64.bv.add_code_ref(other, 0x500000, 0x403000)
+    with pytest.raises(adapter.DeferredLookup) as raised:
+        go(x64, MOV_EAX, quick=True)
+    assert raised.value.variable.name == "g_count"
+    assert x64.bv.code_ref_queries == [(0x403000, 1, 3)]
+    result = go(x64, MOV_EAX, variable=raised.value.variable)
+    assert (result.target, result.total) == (MOV_MEM, 3)
+    assert x64.bv.code_ref_queries[1:] == [(0x403000, 1, 3), (0x403000, 1, None)]
+    assert go(x64, MOV_MEM, quick=True).target == JMP  # now cached
+    assert len(x64.bv.code_ref_queries) == 3
+
+
+def test_a_lightly_referenced_global_is_read_at_once_when_quick(x64):
+    _global_uses(x64)
+    assert go(x64, MOV_EAX, quick=True).target == MOV_MEM
+    assert x64.bv.code_ref_queries == [(0x403000, 1, adapter._DATA_REF_QUICK_LIMIT + 1)]
+
+
+def test_a_reference_listed_twice_counts_once(x64):
+    _global_uses(x64)
+    x64.bv.add_code_ref(x64.func, MOV_MEM, 0x403000)
+    assert go(x64, MOV_EAX).total == 3
+
+
+def test_uses_of_the_fields_of_a_structure_count(x64):
+    _global_uses(x64, "g_ctx", 0x20, (0x403000, 0x403018, 0x403008))
+    x64.bv.add_code_ref(x64.func, NOP, 0x403020)  # just past the structure
+    result = go(x64, MOV_EAX)
+    assert (result.variable, result.target, result.total) == ("g_ctx", MOV_MEM, 3)
+    assert x64.bv.code_ref_queries[0][:2] == (0x403000, 0x20)
+
+
+def test_a_field_under_the_cursor_follows_its_structure(x64):
+    _global_uses(x64, "g_ctx", 0x20, (0x403000, 0x403018, 0x403008))
+    token = bn.InstructionTextToken(T.DataSymbolToken, "g_ctx+0x18", 0x403018)
+    result = go(x64, MOV_MEM, cursor=adapter.Cursor(x64.func, "disassembly", token=token))
+    assert (result.variable, result.target) == ("g_ctx", JMP)
+
+
+def test_a_field_reference_is_offered_as_its_structure(x64):
+    x64.bv.add_data_var(0x403000, "g_ctx", 0x20)
+    x64.bv.add_code_ref(x64.func, MOV_EAX, 0x403010)
+    x64.bv.add_code_ref(x64.func, JMP, 0x403000)
+    result = go(x64, MOV_EAX)
+    assert (result.variable, result.target, result.total) == ("g_ctx", JMP, 2)
+
+
+def test_an_address_past_the_previous_variable_is_not_a_field(x64):
+    x64.bv.add_data_var(0x403000, "g_small", 4)
+    x64.bv.add_code_ref(x64.func, MOV_EAX, 0x403004)
+    with pytest.raises(adapter.ActionError, match="no MLIL variable or global data variable is used"):
+        go(x64, MOV_EAX)
+
+
+def test_a_previous_variable_of_unknown_size_is_not_a_container(x64, monkeypatch):
+    x64.bv.add_code_ref(x64.func, MOV_EAX, 0x403004)
+
+    class Untyped:
+        address = 0x403000
+        type = None
+
+    monkeypatch.setattr(x64.bv, "get_previous_data_var_before", lambda addr: Untyped())
+    assert adapter._data_variable(x64.bv, 0x403004) is None
+
+    class NoAddress:
+        type = bn.Type(bn.TypeClass.StructureTypeClass, 0x10)
+
+    monkeypatch.setattr(x64.bv, "get_previous_data_var_before", lambda addr: NoAddress())
+    assert adapter._data_variable(x64.bv, 0x403004) is None
+
+    def boom(addr):
+        raise RuntimeError("no data variables")
+
+    monkeypatch.setattr(x64.bv, "get_previous_data_var_before", boom)
+    assert adapter._data_variable(x64.bv, 0x403004) is None
+    monkeypatch.setattr(x64.bv, "get_previous_data_var_before", lambda addr: None)
+    assert adapter._data_variable(x64.bv, 0x403004) is None
+
+
+def test_the_width_of_an_odd_data_variable(monkeypatch):
+    class Hostile:
+        @property
+        def type(self):
+            raise RuntimeError("gone")
+
+    class Sized:
+        type = bn.Type(bn.TypeClass.IntegerTypeClass, 0)
+
+    assert adapter._data_width(Hostile()) == 0
+    assert adapter._data_width(Sized()) == 0
+    assert adapter._data_width(None) == 0
+
+
+def test_a_huge_global_is_looked_up_over_its_first_bytes_only(x64, monkeypatch):
+    monkeypatch.setattr(adapter, "_MAX_DATA_WIDTH", 0x10)
+    _global_uses(x64, "g_big", 0x20, (0x403000, 0x403018, 0x403008))
+    result = go(x64, MOV_EAX)
+    assert (result.target, result.total) == (JMP, 2)
+    assert x64.bv.code_ref_queries[0][:2] == (0x403000, 0x10)
+    assert bn.logs("warn") == ["g_big is 32 bytes long; only the references to its first 16 bytes are followed"]
+
+
+def test_the_globals_offered_for_one_instruction_are_capped_with_a_warning(x64, variables, monkeypatch):
+    monkeypatch.setattr(adapter, "_MAX_DATA_CANDIDATES", 2)
+    for target in (0x403000, 0x403100, 0x403200):
+        x64.bv.add_data_var(target)
+        x64.bv.add_code_ref(x64.func, MOV_RAX, target)
+    x64.bv.add_code_ref(x64.func, MOV_RAX, 0x403000)  # the same variable again
+    prompts = Prompts(choices=[None])
+    with pytest.raises(adapter.Cancelled):
+        go(x64, MOV_RAX, prompts.choose)
+    assert prompts.asked[0][1][2:] == [
+        "data_403000 (global data at 0x403000)",
+        "data_403100 (global data at 0x403100)",
+    ]
+    assert bn.logs("warn") == [
+        "the instruction at 0x40100f references at least 3 global data variables; only the first 2 are offered"
+    ]
+
+
+def test_many_outgoing_references_are_all_resolved(x64, variables):
+    # More than 64 code targets (a jump table): a data variable after them is still offered.
+    for index in range(80):
+        x64.bv.add_code_ref(x64.func, MOV_RAX, 0x402000 + index)
+    x64.bv.add_data_var(0x403000, "g_late")
+    x64.bv.add_code_ref(x64.func, MOV_RAX, 0x403000)
+    prompts = Prompts(choices=[None])
+    with pytest.raises(adapter.Cancelled):
+        go(x64, MOV_RAX, prompts.choose)
+    assert prompts.asked[0][1][-1] == "g_late (global data at 0x403000)"
+    assert bn.logs("warn") == []
+
+
+def test_truncated_global_uses_are_flagged(x64, monkeypatch):
+    monkeypatch.setattr(adapter, "_MAX_DATA_USES", 2)
+    _global_uses(x64)
+    result = go(x64, MOV_EAX)
+    assert result.truncated and result.total == 2
+    assert go(x64, MOV_MEM).truncated  # also when the uses come from the cache
+    x64.func.add_variable("rax_1", [MOV_EAX, MOV_RAX])
+    x64.bv.session_data.pop("quick_actions.variable")
+    assert not go(x64, MOV_EAX, Prompts(choices=[0]).choose).truncated
+
+
+def test_a_bit_field_edit_that_would_change_relocated_bytes_is_refused(monkeypatch):
+    program = make_program(MOV_SAME + b"\xc3")
+    program.bv.relocations = {X64_BASE + 2}
+    monkeypatch.setattr(adapter, "plan_immediate_edit", lambda *args, **kwargs: ())
+    monkeypatch.setattr(adapter, "plan_bitfield_edit", lambda *args, **kwargs: (bytes.fromhex("c7452010000000"),))
+    prompts = Prompts(choices=[0], values=[0x20])
+    with pytest.raises(adapter.ActionError, match="would change relocated bytes"):
+        adapter.edit_constant_at(program.bv, X64_BASE, prompts.choose, prompts.ask_value)
+    assert program.bv.writes == []
+
+
+def test_a_constant_whose_fields_cannot_be_searched_counts_as_relocated(x64, monkeypatch):
+    def boom(*args, **kwargs):
+        raise ParseError("too long")
+
+    monkeypatch.setattr(adapter, "find_immediate_fields", boom)
+    x64.bv.relocations = {MOV_MEM + 2}
+    with pytest.raises(adapter.ActionError, match="a relocation covers the instruction at 0x401008"):
+        adapter.edit_constant_at(x64.bv, MOV_MEM, never_choose, Prompts().ask_value)
+
+
+def test_targets_that_are_not_addresses_are_skipped(x64, monkeypatch):
+    x64.bv.add_data_var(0x403000, "g")
+    x64.bv.add_code_ref(x64.func, MOV_EAX, 0x403000)
+    x64.bv.add_code_ref(x64.func, JMP, 0x403000)
+    monkeypatch.setattr(x64.bv, "get_code_refs_from", lambda addr, func=None: ["odd", None, 0x403000])
+    assert go(x64, MOV_EAX).variable == "g"
