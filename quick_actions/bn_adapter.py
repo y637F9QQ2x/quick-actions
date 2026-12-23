@@ -36,6 +36,7 @@ from .core.expression import is_hex_word
 from .core.immediate import (
     MAX_INSTRUCTION_LENGTH,
     VALID_WIDTHS,
+    ImmediateField,
     changed_span,
     find_immediate_fields,
     nop_pad,
@@ -79,8 +80,10 @@ __all__ = [
     "InstructionSite",
     "NavigationResult",
     "NavigationTarget",
+    "VariableChoice",
     "choose_constant_at",
     "choose_variable_at",
+    "choose_variable_to_follow",
     "convert_token",
     "current_display",
     "cycle_display_at",
@@ -1126,8 +1129,19 @@ def _relocation_message(site: InstructionSite) -> str:
     )
 
 
+def _encodes_operand(site: InstructionSite, operand: IntOperand, item: ImmediateField) -> bool:
+    """True when ``item`` encodes ``operand``: changing its lowest bit changes that constant and nothing else.
+
+    Another field (a displacement, say) may hold the same value without encoding it.
+    """
+    probe = bytearray(site.data)
+    probe[item.offset if item.byteorder == "little" else item.end - 1] ^= 1
+    changed = _decode_value(site, operand, bytes(probe))
+    return changed is not None and changed != _decode_value(site, operand, site.data)
+
+
 def _operand_clear_of_relocations(site: InstructionSite, operand: IntOperand) -> bool:
-    """True when a byte-aligned field holding the operand is free of relocations.
+    """True when a byte-aligned field encoding the operand is free of relocations.
 
     A constant whose bytes cannot be located (one stored in a bit field, or whose field
     is relocated) counts as relocated, so it is refused before a value is asked for.
@@ -1139,7 +1153,10 @@ def _operand_clear_of_relocations(site: InstructionSite, operand: IntOperand) ->
             fields.update(find_immediate_fields(site.data, value, byteorder=order))
         except QuickActionsError:
             continue
-    return any(not relocation_in(site.view, site.address + item.offset, item.width) for item in fields)
+    return any(
+        not relocation_in(site.view, site.address + item.offset, item.width) and _encodes_operand(site, operand, item)
+        for item in fields
+    )
 
 
 def _write_span(site: InstructionSite, candidate: bytes, relocated: bool) -> Optional[tuple[int, int]]:
@@ -1402,6 +1419,8 @@ class _DataVariable:
     name: str
     width: int = 1
     """Size of the variable's type in bytes (at least 1): uses of any of its bytes count."""
+    target: Optional[int] = field(default=None, compare=False)
+    """The address inside the variable that the instruction or cursor referenced, if known."""
 
 
 def variables_at(function: Any, address: int, il: str = "mlil") -> list[Any]:
@@ -1447,7 +1466,9 @@ def _data_name(bv: Any, address: int) -> str:
 
 
 _MAX_DATA_WIDTH = 1 << 20
-"""Most bytes of one global data variable whose references are looked up (1 MiB)."""
+"""Most bytes of one global data variable whose references are looked up (1 MiB), around the referenced one."""
+_MAX_DATA_TARGETS = 4096
+"""Most outgoing references of one instruction that are checked for global data variables."""
 _MAX_DATA_CANDIDATES = 64
 """Most global data variables offered for one instruction."""
 _DATA_REF_QUICK_LIMIT = 4096
@@ -1477,7 +1498,7 @@ def _data_variable(bv: Any, address: int) -> Optional[_DataVariable]:
     except Exception:
         found = None
     if found is not None:
-        return _DataVariable(address, _data_name(bv, address), max(1, _data_width(found)))
+        return _DataVariable(address, _data_name(bv, address), max(1, _data_width(found)), address)
     try:
         found = bv.get_previous_data_var_before(address)
         start = getattr(found, "address", None)
@@ -1486,18 +1507,22 @@ def _data_variable(bv: Any, address: int) -> Optional[_DataVariable]:
     width = _data_width(found)
     if found is None or not _is_int(start) or not width or not start <= address < start + width:
         return None
-    return _DataVariable(start, _data_name(bv, start), width)
+    return _DataVariable(start, _data_name(bv, start), width, address)
 
 
 def _data_variables_at(bv: Any, function: Any, address: int) -> list[_DataVariable]:
     try:
-        targets = list(bv.get_code_refs_from(address, function) or ())
+        targets = list(islice(bv.get_code_refs_from(address, function) or (), _MAX_DATA_TARGETS + 1))
     except Exception:
         return []
+    if len(targets) > _MAX_DATA_TARGETS:
+        del targets[_MAX_DATA_TARGETS:]
+        log_warn(
+            f"the instruction at {address:#x} references at least {_MAX_DATA_TARGETS + 1} addresses; only the"
+            f" first {_MAX_DATA_TARGETS} are checked for global data variables"
+        )
     found: list[_DataVariable] = []
-    for target in targets:
-        if not _is_int(target):
-            continue
+    for target in dict.fromkeys(target for target in targets if _is_int(target)):
         data = _data_variable(bv, target)
         if data is None or data in found:
             continue
@@ -1519,7 +1544,26 @@ def _analysis_identity(function: Any) -> Any:
         return None
 
 
-def _cached_data_refs(bv: Any, function: Any, identity: Any, data: _DataVariable) -> Any:
+def _data_window(data: _DataVariable) -> tuple[int, int]:
+    """``(address, length)`` of the bytes of ``data`` whose references are looked up.
+
+    All of them up to :data:`_MAX_DATA_WIDTH`; for a longer variable that many bytes
+    around the referenced address (kept inside the variable), so the use there counts.
+    """
+    if data.width <= _MAX_DATA_WIDTH:
+        return data.address, data.width
+    end = data.address + data.width
+    target = data.target if _is_int(data.target) and data.address <= data.target < end else data.address
+    return min(max(data.address, target - _MAX_DATA_WIDTH // 2), end - _MAX_DATA_WIDTH), _MAX_DATA_WIDTH
+
+
+def _data_key(data: _DataVariable, window: tuple[int, int]) -> tuple[int, ...]:
+    """The cache key of the uses of ``data`` read over ``window``."""
+    whole = (data.address, data.width)
+    return whole if window == whole else (*whole, window[0])
+
+
+def _cached_data_refs(bv: Any, function: Any, identity: Any, key: tuple[int, ...]) -> Any:
     memo = _recall(bv, _DATA_REF_CACHE_KEY)
     if identity is None or not isinstance(memo, list):
         return None
@@ -1527,7 +1571,7 @@ def _cached_data_refs(bv: Any, function: Any, identity: Any, data: _DataVariable
         if (
             isinstance(entry, tuple)
             and len(entry) == 5
-            and entry[2] == (data.address, data.width)
+            and entry[2] == key
             and _same_function(entry[0], function)
             and _same_il(entry[1], identity)
         ):
@@ -1537,7 +1581,7 @@ def _cached_data_refs(bv: Any, function: Any, identity: Any, data: _DataVariable
 
 
 def _store_data_refs(
-    bv: Any, function: Any, identity: Any, data: _DataVariable, refs: list[tuple[int, int]], truncated: bool
+    bv: Any, function: Any, identity: Any, key: tuple[int, ...], refs: list[tuple[int, int]], truncated: bool
 ) -> None:
     if identity is None:
         return
@@ -1548,11 +1592,11 @@ def _store_data_refs(
         if not (
             isinstance(entry, tuple)
             and len(entry) == 5
-            and entry[2] == (data.address, data.width)
+            and entry[2] == key
             and _same_function(entry[0], function)
         )
     ]
-    entries.append((function, identity, (data.address, data.width), tuple(refs), truncated))
+    entries.append((function, identity, key, tuple(refs), truncated))
     del entries[:-DATA_REF_CACHE_LIMIT]
     _remember(bv, _DATA_REF_CACHE_KEY, entries)
 
@@ -1569,22 +1613,22 @@ def _data_references(
     that has more raises :class:`DeferredLookup` instead of reading them all.
     """
     identity = _analysis_identity(function)
-    cached = _cached_data_refs(bv, function, identity, data)
+    start, width = _data_window(data)
+    key = _data_key(data, (start, width))
+    cached = _cached_data_refs(bv, function, identity, key)
     if cached is not None:
         return list(cached[0]), cached[1]
-    width = min(data.width, _MAX_DATA_WIDTH)
     if width < data.width:
-        log_warn(
-            f"{data.name} is {data.width} bytes long; only the references to its first {_MAX_DATA_WIDTH}"
-            " bytes are followed"
-        )
+        offset = start - data.address
+        which = f"first {width} bytes" if offset == 0 else f"{width} bytes from offset {offset:#x}"
+        log_warn(f"{data.name} is {data.width} bytes long; only the references to its {which} are followed")
     try:
-        first = bv.get_code_refs(data.address, length=width, max_items=_DATA_REF_QUICK_LIMIT + 1)
+        first = bv.get_code_refs(start, length=width, max_items=_DATA_REF_QUICK_LIMIT + 1)
         refs = list(islice(first or (), _DATA_REF_QUICK_LIMIT + 1))
         if len(refs) > _DATA_REF_QUICK_LIMIT:
             if quick:
                 raise DeferredLookup(data)
-            refs = bv.get_code_refs(data.address, length=width) or ()
+            refs = bv.get_code_refs(start, length=width) or ()
         seen: set[int] = set()
         in_function = []
         for ref in refs:
@@ -1605,7 +1649,7 @@ def _data_references(
             f"{data.name} has at least {_MAX_DATA_USES + 1} uses in this function;"
             f" only the first {_MAX_DATA_USES} are followed"
         )
-    _store_data_refs(bv, function, identity, data, in_function, truncated)
+    _store_data_refs(bv, function, identity, key, in_function, truncated)
     return in_function, truncated
 
 
@@ -2070,14 +2114,47 @@ def navigate_variable_use(
     )
 
 
+@dataclass(frozen=True)
+class VariableChoice:
+    """The variable Next and Previous Variable Use follow, as :func:`choose_variable_to_follow` set it."""
+
+    name: str
+    total: int
+    """Number of its uses in the function."""
+    truncated: bool = False
+    """True when it has more uses than are followed: ``total`` is then a lower bound."""
+
+
 def choose_variable_at(bv: Any, address: int, choose: Chooser, *, il: str = "mlil", cursor: Cursor = NO_CURSOR) -> tuple[str, int]:
     """Ask which variable Next and Previous Variable Use follow from ``address``.
 
-    Returns the chosen name and its number of uses.  The choice holds while the cursor
+    Returns the chosen name and its number of uses (see :func:`choose_variable_to_follow`
+    for whether that number is a lower bound).  The choice holds while the cursor
     stays at ``address`` or at the uses the navigation commands step to.
     """
+    choice = choose_variable_to_follow(bv, address, choose, il=il, cursor=cursor)
+    return choice.name, choice.total
+
+
+def choose_variable_to_follow(
+    bv: Any,
+    address: int,
+    choose: Chooser,
+    *,
+    il: str = "mlil",
+    cursor: Cursor = NO_CURSOR,
+    variable: Any = None,
+    quick: bool = False,
+) -> VariableChoice:
+    """Like :func:`choose_variable_at`, but says whether the number of uses is a lower bound.
+
+    With ``quick`` (on the UI thread), a global data variable whose uses are not known
+    yet and that has many references in the file raises :class:`DeferredLookup` once it
+    is picked; a background task then passes it back as ``variable``, which is followed
+    without asking again.
+    """
     level = _il_level(il)
-    followed = _follow(bv, address, choose, level, cursor, force_prompt=True)
+    followed = _follow(bv, address, choose, level, cursor, force_prompt=True, variable=variable, quick=quick)
     assert followed.ordering is not None
     here = [use for use in followed.uses if use.address == address]
     key = here[0].key if here else (followed.ordering.cursor_key(address, cursor, True) or (address, KEY_MIN))
@@ -2086,5 +2163,5 @@ def choose_variable_at(bv: Any, address: int, choose: Chooser, *, il: str = "mli
         _VARIABLE_MEMORY_KEY,
         (_function_start(followed.function), _variable_key(followed.var), address, key, followed.ordering.level),
     )
-    return followed.name, len(followed.uses)
+    return VariableChoice(followed.name, len(followed.uses), followed.truncated)
 

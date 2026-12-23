@@ -696,29 +696,47 @@ def previous_variable_use(bv: Any, address: int, cursor: adapter.Cursor) -> None
     _go_to_use(bv, address, False, "Previous Variable Use", cursor)
 
 
-def _choose_and_report(bv: Any, address: int, il: str, cursor: adapter.Cursor) -> None:
-    name, count = adapter.choose_variable_at(bv, address, _choose, il=il, cursor=cursor)
-    _report(f"Next and Previous Variable Use now follow {name} ({count} {il.upper()} use{'s' if count != 1 else ''})")
+def _choose_and_report(bv: Any, address: int, il: str, cursor: adapter.Cursor, variable: Any = None) -> Any:
+    """Ask for the variable (or follow ``variable``) and report its uses.
+
+    Without ``variable`` this runs on the main thread and stays quick: a global whose
+    references are many is returned instead, for a background task to pass back.
+    """
+    try:
+        choice = adapter.choose_variable_to_follow(
+            bv, address, _choose, il=il, cursor=cursor, variable=variable, quick=variable is None
+        )
+    except adapter.DeferredLookup as deferred:
+        return deferred.variable
+    # When uses were left out (see the log), the count is only a lower bound.
+    count = f"at least {choice.total + 1}" if choice.truncated else f"{choice.total}"
+    plural = "s" if choice.truncated or choice.total != 1 else ""
+    _report(f"Next and Previous Variable Use now follow {choice.name} ({count} {il.upper()} use{plural})")
+    return None
 
 
 @_command("Choose Variable to Follow", notify=True)
 def choose_variable(bv: Any, address: int, cursor: adapter.Cursor) -> None:
     il = _navigation_il(cursor)
     function = adapter.function_at(bv, address, cursor)
+    title = "Choose Variable to Follow"
     if _il_ready(bv, function, il):
-        _choose_and_report(bv, address, il, cursor)
+        deferred = _choose_and_report(bv, address, il, cursor)
+        if deferred is not None:
+            # A global referenced from many places: its references are read in the background.
+            _start_il_task(
+                bv, address, il, title, True, cursor, lambda: _choose_and_report(bv, address, il, cursor, deferred)
+            )
         return
-    # The IL is generated in the background; the list then opens on the main thread.
-    _start_il_task(
-        bv,
-        address,
-        il,
-        "Choose Variable to Follow",
-        True,
-        cursor,
-        lambda: _on_main_thread(lambda: _choose_and_report(bv, address, il, cursor)),
-        "to list the variables used here",
-    )
+
+    def then() -> None:
+        # The list opens on the main thread; a heavy lookup stays in this task.
+        deferred = _on_main_thread(lambda: _choose_and_report(bv, address, il, cursor))
+        if deferred is not None:
+            _choose_and_report(bv, address, il, cursor, deferred)
+
+    # The IL is generated in the background first.
+    _start_il_task(bv, address, il, title, True, cursor, then, "to list the variables used here")
 
 
 # ------------------------------------------------------------------ validity

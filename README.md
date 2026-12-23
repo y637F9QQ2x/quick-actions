@@ -262,8 +262,10 @@ Nothing is changed when a command fails.
   positions are kept for 8 functions per file.
 - Navigation follows at most 100,000 uses of one global data variable in a function
   (the status bar then shows the count as "at least"), looks up references to at most
-  the first 1 MiB of a global data variable, and offers at most 64 global data
-  variables for one instruction. Each limit that applies is noted in the log.
+  1 MiB of a global data variable (for a longer one, the 1 MiB around the referenced
+  field), checks at most 4,096 addresses referenced by one instruction for global data
+  variables, and offers at most 64 global data variables for one instruction. Each
+  limit that applies is noted in the log.
 - Lifted IL and Mapped Medium Level IL views number their instructions differently
   from Low and Medium Level IL, so there the commands work from the address of the
   cursor line and navigation goes to an address rather than to an exact IL line.

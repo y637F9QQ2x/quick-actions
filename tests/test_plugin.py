@@ -1158,3 +1158,55 @@ def test_a_count_past_the_cap_is_reported_as_a_lower_bound(commands, x64, monkey
     )
     run(commands, "Next Variable Use", x64, MOV_EAX)
     assert bn.logs("info")[-1] == "x: at least 5 uses at 0x2"
+
+
+def test_choose_variable_looks_up_a_heavily_referenced_global_in_a_background_task(commands, x64, monkeypatch):
+    _heavy_global(x64, monkeypatch)
+    bn.queue_answers("get_choice_input", 0)
+    run(commands, "Choose Variable to Follow...", x64, MOV_EAX)
+    (task,) = bn.BackgroundTaskThread.started
+    assert task.finished and bn.main_thread_calls == []
+    assert x64.bv.code_ref_queries == [(0x403000, 1, 3), (0x403000, 1, 3), (0x403000, 1, None)]
+    assert len([call for call in bn.interaction_calls if call[0] == "get_choice_input"]) == 1
+    assert bn.logs("info") == ["Next and Previous Variable Use now follow g_cookie (3 MLIL uses)"]
+    run(commands, "Next Variable Use", x64, MOV_EAX)  # the choice holds and the uses are known
+    assert bn.logs("info")[-1] == "g_cookie: use 2 of 3 at 0x401008"
+    assert len(bn.BackgroundTaskThread.started) == 1
+
+
+def test_choose_variable_after_generating_the_il_reads_the_references_off_the_main_thread(commands, x64, monkeypatch):
+    _heavy_global(x64, monkeypatch)
+    x64.func.il_ready["mlil"] = False
+    on_main = []
+    wait = bn.execute_on_main_thread_and_wait
+
+    def tracked(func):
+        on_main.append(True)
+        try:
+            wait(func)
+        finally:
+            on_main.pop()
+
+    monkeypatch.setattr(bn, "execute_on_main_thread_and_wait", tracked)
+    queries = []
+    refs = x64.bv.get_code_refs
+    monkeypatch.setattr(
+        x64.bv,
+        "get_code_refs",
+        lambda addr, length=None, max_items=None: queries.append((bool(on_main), max_items)) or refs(addr, length, max_items),
+    )
+    bn.queue_answers("get_choice_input", 0)
+    run(commands, "Choose Variable to Follow...", x64, MOV_EAX)
+    assert queries == [(True, 3), (False, 3), (False, None)]  # only a bounded read runs on the main thread
+    assert len(bn.main_thread_calls) == 1
+    assert bn.logs("info") == ["Next and Previous Variable Use now follow g_cookie (3 MLIL uses)"]
+
+
+def test_choose_variable_reports_a_capped_count_as_a_lower_bound(commands, x64, monkeypatch):
+    monkeypatch.setattr(adapter, "_MAX_DATA_USES", 2)
+    x64.bv.add_data_var(0x403000, "g_count")
+    for source in (MOV_EAX, MOV_MEM, JMP):
+        x64.bv.add_code_ref(x64.func, source, 0x403000)
+    bn.queue_answers("get_choice_input", 0)
+    run(commands, "Choose Variable to Follow...", x64, MOV_EAX)
+    assert bn.logs("info") == ["Next and Previous Variable Use now follow g_count (at least 3 MLIL uses)"]

@@ -26,6 +26,7 @@ from qa_testkit import (
 
 from quick_actions import bn_adapter as adapter
 from quick_actions.core.errors import ParseError, QuickActionsError
+from quick_actions.core.immediate import ImmediateField
 from quick_actions.core.operands import MAX_TOKENS, render_tokens
 
 T = bn.InstructionTextTokenType
@@ -2286,11 +2287,11 @@ def test_a_constant_in_no_located_field_counts_as_relocated(x64):
 
 
 def test_an_edit_that_would_change_relocated_bytes_is_refused(monkeypatch):
-    # The displacement and the immediate both read 0x10; the relocated displacement is
-    # the only field that decodes as the edited operand.
+    # Only the top byte of the immediate is relocated: its low byte is free, so a value is
+    # asked for, but a value that changes the top byte is refused.
     program = make_program(MOV_SAME + b"\xc3")
-    program.bv.relocations = {X64_BASE + 2}
-    prompts = Prompts(choices=[0], values=[0x20])
+    program.bv.relocations = {X64_BASE + 6}
+    prompts = Prompts(choices=[1], values=[0x01000010])
     with pytest.raises(adapter.ActionError, match="would change relocated bytes of the instruction at 0x401000"):
         adapter.edit_constant_at(program.bv, X64_BASE, prompts.choose, prompts.ask_value)
     assert program.bv.writes == [] and program.read(X64_BASE, 7) == MOV_SAME
@@ -2561,10 +2562,10 @@ def test_truncated_global_uses_are_flagged(x64, monkeypatch):
 
 def test_a_bit_field_edit_that_would_change_relocated_bytes_is_refused(monkeypatch):
     program = make_program(MOV_SAME + b"\xc3")
-    program.bv.relocations = {X64_BASE + 2}
+    program.bv.relocations = {X64_BASE + 6}
     monkeypatch.setattr(adapter, "plan_immediate_edit", lambda *args, **kwargs: ())
-    monkeypatch.setattr(adapter, "plan_bitfield_edit", lambda *args, **kwargs: (bytes.fromhex("c7452010000000"),))
-    prompts = Prompts(choices=[0], values=[0x20])
+    monkeypatch.setattr(adapter, "plan_bitfield_edit", lambda *args, **kwargs: (bytes.fromhex("c7451010000001"),))
+    prompts = Prompts(choices=[1], values=[0x01000010])
     with pytest.raises(adapter.ActionError, match="would change relocated bytes"):
         adapter.edit_constant_at(program.bv, X64_BASE, prompts.choose, prompts.ask_value)
     assert program.bv.writes == []
@@ -2586,3 +2587,121 @@ def test_targets_that_are_not_addresses_are_skipped(x64, monkeypatch):
     x64.bv.add_code_ref(x64.func, JMP, 0x403000)
     monkeypatch.setattr(x64.bv, "get_code_refs_from", lambda addr, func=None: ["odd", None, 0x403000])
     assert go(x64, MOV_EAX).variable == "g"
+
+
+# ------------------------------------------------- regression: windows, target cap, choice
+
+
+def test_a_field_past_the_width_cap_is_followed_around_it(x64, monkeypatch):
+    # A global longer than the cap: the bytes looked up surround the referenced field,
+    # so the use under the cursor stays among the uses.
+    monkeypatch.setattr(adapter, "_MAX_DATA_WIDTH", 0x10)
+    _global_uses(x64, "g_big", 0x40, (0x403000, 0x403030, 0x403034))
+    result = go(x64, MOV_MEM)
+    assert (result.variable, result.target, result.total) == ("g_big", JMP, 2)
+    assert x64.bv.code_ref_queries[0][:2] == (0x403028, 0x10)
+    assert bn.logs("warn") == ["g_big is 64 bytes long; only the references to its 16 bytes from offset 0x28 are followed"]
+
+
+def test_the_window_of_a_huge_global_stays_inside_it_and_is_kept_per_window(x64, monkeypatch):
+    monkeypatch.setattr(adapter, "_MAX_DATA_WIDTH", 0x10)
+    _global_uses(x64, "g_big", 0x40, (0x403000, 0x403034, 0x40303C))
+    token = bn.InstructionTextToken(T.DataSymbolToken, "g_big+0x3c", 0x40303C)
+    cursor = adapter.Cursor(x64.func, "disassembly", token=token)
+    result = go(x64, JMP, cursor=cursor)
+    assert (result.target, result.total, result.wrapped) == (MOV_MEM, 2, True)
+    assert x64.bv.code_ref_queries[0][:2] == (0x403030, 0x10)
+    (entry,) = x64.bv.session_data["quick_actions.data_refs"]
+    assert entry[2] == (0x403000, 0x40, 0x403030)
+    go(x64, JMP, cursor=cursor)
+    assert len(x64.bv.code_ref_queries) == 1  # the same window comes from the cache
+
+
+def test_the_outgoing_references_checked_for_globals_are_capped_with_a_warning(x64, monkeypatch):
+    monkeypatch.setattr(adapter, "_MAX_DATA_TARGETS", 3)
+    for index in range(4):
+        x64.bv.add_code_ref(x64.func, MOV_EAX, 0x402000 + index)
+    x64.bv.add_data_var(0x403000, "g_late")
+    x64.bv.add_code_ref(x64.func, MOV_EAX, 0x403000)
+    looked_up = []
+    lookup = x64.bv.get_data_var_at
+    monkeypatch.setattr(x64.bv, "get_data_var_at", lambda addr: looked_up.append(addr) or lookup(addr))
+    with pytest.raises(adapter.ActionError, match="no MLIL variable or global data variable is used"):
+        go(x64, MOV_EAX)
+    assert looked_up == [0x402000, 0x402001, 0x402002]
+    assert bn.logs("warn") == [
+        "the instruction at 0x401000 references at least 4 addresses; only the first 3 are checked for"
+        " global data variables"
+    ]
+
+
+def test_the_same_outgoing_target_is_looked_up_once(x64, monkeypatch):
+    x64.bv.add_data_var(0x403000, "g")
+    for _ in range(3):
+        x64.bv.add_code_ref(x64.func, MOV_EAX, 0x402000)
+    x64.bv.add_code_ref(x64.func, MOV_EAX, 0x403000)
+    x64.bv.add_code_ref(x64.func, JMP, 0x403000)
+    looked_up = []
+    lookup = x64.bv.get_data_var_at
+    monkeypatch.setattr(x64.bv, "get_data_var_at", lambda addr: looked_up.append(addr) or lookup(addr))
+    assert go(x64, MOV_EAX).variable == "g"
+    assert looked_up == [0x402000, 0x403000]
+
+
+def _heavy(program, monkeypatch):
+    monkeypatch.setattr(adapter, "_DATA_REF_QUICK_LIMIT", 2)
+    _global_uses(program)
+    other = program.bv.add_function(0x500000, 0x10)
+    for _ in range(3):
+        program.bv.add_code_ref(other, 0x500000, 0x403000)
+
+
+def test_choosing_a_heavily_referenced_global_defers_its_lookup_when_quick(x64, monkeypatch):
+    _heavy(x64, monkeypatch)
+    prompts = Prompts(choices=[0])
+    with pytest.raises(adapter.DeferredLookup) as raised:
+        adapter.choose_variable_to_follow(x64.bv, MOV_EAX, prompts.choose, quick=True)
+    assert len(prompts.asked) == 1 and x64.bv.code_ref_queries == [(0x403000, 1, 3)]
+    assert "quick_actions.variable" not in x64.bv.session_data
+    choice = adapter.choose_variable_to_follow(x64.bv, MOV_EAX, never_choose, variable=raised.value.variable)
+    assert choice == adapter.VariableChoice("g_count", 3, False)
+    assert x64.bv.code_ref_queries[1:] == [(0x403000, 1, 3), (0x403000, 1, None)]
+    assert go(x64, MOV_EAX, quick=True).target == MOV_MEM  # the choice holds and the uses are cached
+
+
+def test_choosing_a_global_past_the_use_cap_says_the_count_is_a_lower_bound(x64, monkeypatch):
+    monkeypatch.setattr(adapter, "_MAX_DATA_USES", 2)
+    _global_uses(x64)
+    choice = adapter.choose_variable_to_follow(x64.bv, MOV_EAX, Prompts(choices=[0]).choose)
+    assert choice == adapter.VariableChoice("g_count", 2, True)
+    assert adapter.choose_variable_at(x64.bv, MOV_EAX, Prompts(choices=[0]).choose) == ("g_count", 2)
+
+
+def test_a_constant_whose_own_field_is_relocated_is_refused_before_asking(monkeypatch):
+    # The displacement and the immediate both read 0x10; the displacement is relocated.
+    # The immediate's bytes hold the same value but do not encode the displacement.
+    program = make_program(MOV_SAME + b"\xc3")
+    program.bv.relocations = {X64_BASE + 2}
+    prompts = Prompts(choices=[0], values=[0x20])
+    with pytest.raises(adapter.ActionError, match=r"a relocation covers the constant \+0x10 of the instruction at 0x401000"):
+        adapter.edit_constant_at(program.bv, X64_BASE, prompts.choose, prompts.ask_value)
+    assert prompts.value_prompts == [] and program.bv.writes == []
+
+
+def test_the_unrelocated_operand_beside_an_equal_relocated_one_is_still_editable():
+    program = make_program(MOV_SAME + b"\xc3")
+    program.bv.relocations = {X64_BASE + 2}
+    prompts = Prompts(choices=[1], values=[0x20])
+    result = adapter.edit_constant_at(program.bv, X64_BASE, prompts.choose, prompts.ask_value)
+    assert result.new_bytes == bytes.fromhex("c7451020000000")
+    assert program.bv.writes == [(X64_BASE + 3, b"\x20")]
+
+
+def test_a_field_is_probed_in_the_byte_order_of_the_architecture(monkeypatch):
+    class Site:
+        data = bytes.fromhex("00000010")
+
+    decoded = []
+    monkeypatch.setattr(adapter, "_decode_value", lambda site, operand, candidate: decoded.append(candidate))
+    assert not adapter._encodes_operand(Site(), None, ImmediateField(0, 4, "big"))
+    assert decoded == [bytes.fromhex("00000011")]  # the lowest bit of a big-endian field is in its last byte
