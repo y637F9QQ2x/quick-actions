@@ -120,7 +120,7 @@ def test_fuzz_literals_against_python_int():
 
 def test_fuzz_literals_with_arbitrary_text():
     r = rng()
-    pool = string.printable + "'\\é٣１\x00\x7f‮"
+    pool = string.printable + "'\\\u00e9\u0663\uff11\x00\x7f\u202e"
     for _ in range(ITERATIONS):
         length = r.choice((0, 1, 2, 3, 4, 8, 40, 300))
         text = "".join(r.choice(pool) for _ in range(length))
