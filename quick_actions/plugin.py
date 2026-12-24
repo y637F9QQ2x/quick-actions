@@ -49,7 +49,7 @@ SETTING_NAVIGATION_IL = "quick_actions.navigationIL"
 SETTING_DISPLAY_CYCLE = "quick_actions.displayCycle"
 NAVIGATION_IL_CHOICES = ("auto", "mlil", "hlil")
 MAX_VALUE_ATTEMPTS = 8
-"""How often Edit Constant asks again after a value it cannot read."""
+"""How many times in all Edit Constant shows its prompt while values cannot be read."""
 
 _IGNORED_SCOPES = ["SettingsProjectScope", "SettingsResourceScope"]
 

@@ -84,7 +84,7 @@ and then back to `hex`. Each step sets one of Binary Ninja's integer display typ
 
 `signed_octal` and `pointer` can be added through the setting below.
 
-Each press changes the displayed text, because steps that do not apply to the
+Each press changes the displayed text. Steps that do not apply to the
 constant are skipped: the complement displays when its top bit is clear, `char` when its
 bytes are not characters (file magics such as `'\x7fELF'` are), `inverted_char` for
 single bytes, `float` and `double` for other operand sizes or for bit patterns that are
@@ -139,7 +139,7 @@ hold, and starts with the current value. It accepts
   number although unprefixed numbers mean decimal here.
 
 Values must lie between -2^63 and 2^64 - 1. A value that cannot be read is explained
-and the prompt opens again with your text (up to 8 times), so a typo does not end the
+and the prompt opens again with your text (8 attempts in all), so a typo does not end the
 command.
 
 The new value is stored in one of three ways, and the bytes are only written once the
@@ -360,7 +360,7 @@ UI bridge uses exist in the installed module; otherwise it is skipped.
 | Variable | Effect |
 | --- | --- |
 | `BN_API_PATH` | The directory containing the `binaryninja` package of an installed Binary Ninja, for `tests/test_api_conformance.py` (otherwise the usual install locations are tried). |
-| `QUICK_ACTIONS_PERF` | Set to any non-empty value to also check the wall-clock budgets of the fuzz and parser tests (off by default, because shared CI runners do not meet these wall-clock budgets reliably). |
+| `QUICK_ACTIONS_PERF` | Set to any non-empty value to also check the wall-clock budgets of the fuzz and parser tests (off by default, because shared CI runners do not meet them reliably). |
 
 ## License
 
