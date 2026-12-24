@@ -13,10 +13,10 @@ with Python 3 and no other packages.
 
 ## Commands
 
-The commands are listed under **Plugins > Quick Actions**, in the right-click menu and
-in the command palette (search for "constant" or "variable"). **Quick Actions does not
-assign any keys itself**: bind the commands you want in **Edit > Keybindings**
-(**Binary Ninja > Preferences > Keybindings** on macOS; search for "Quick Actions").
+Quick Actions assigns no keys. Bind the commands you want in Edit > Keybindings
+(Binary Ninja > Preferences > Keybindings on macOS; search for "Quick Actions"). The
+commands are listed under Plugins > Quick Actions, in the right-click menu and in the
+command palette (search for "constant" or "variable").
 
 | Command | What it does |
 | --- | --- |
@@ -44,8 +44,7 @@ With Binary Ninja's UI, every command looks at the token under the cursor first:
   'mov eax, 0x1' at 0x401000 does not have it; nothing was changed"), and Display
   Constant as BOOL on a constant other than 0 or 1 says so rather than picking another
   constant of the instruction. In disassembly, an integer token the instruction does
-  not show (which should not happen) brings up the list of its constants, even when
-  there is only one.
+  not show brings up the list of its constants, even when there is only one.
 * On a variable token, Next and Previous Variable Use follow that variable. On a global
   data symbol (`data_4010a0`, `g_count`), they step through the instructions of the
   current function that reference it.
@@ -59,16 +58,13 @@ When the cursor is not on a token (or the command is run from a script), an inst
 with more than one constant (for example a displacement and an immediate) gets a list
 that shows the instruction text and numbers the disassembly operands. The display
 commands keep the answer while you keep pressing them at that instruction; any other
-command, or a display command at another instruction, forgets it. **Choose Constant...**
+command, or a display command at another instruction, forgets it. Choose Constant...
 asks again and switches to another constant.
 
 ### Display cycling
 
-The default cycle is
-
-`hex` → `signed_hex` → `signed` → `unsigned` → `complement_hex` → `complement_dec` →
-`char` → `inverted_char` → `binary` → `octal` → `float` → `double` → `enum`
-
+The default cycle runs `hex`, `signed_hex`, `signed`, `unsigned`, `complement_hex`,
+`complement_dec`, `char`, `inverted_char`, `binary`, `octal`, `float`, `double`, `enum`
 and then back to `hex`. Each step sets one of Binary Ninja's integer display types:
 
 | Step | Binary Ninja display type | Example |
@@ -88,14 +84,14 @@ and then back to `hex`. Each step sets one of Binary Ninja's integer display typ
 
 `signed_octal` and `pointer` can be added through the setting below.
 
-**Every press changes what the constant shows.** Steps that do not apply to the
+Each press changes the displayed text, because steps that do not apply to the
 constant are skipped: the complement displays when its top bit is clear, `char` when its
 bytes are not characters (file magics such as `'\x7fELF'` are), `inverted_char` for
 single bytes, `float` and `double` for other operand sizes or for bit patterns that are
 not plausible floats, and `enum` for values other than 0 and 1. When two displays
 render the same text, only the first is kept (`signed` and `unsigned` are the same for
-`0x10`; so are `hex` and `signed_hex`), and the display already on screen is never
-"chosen" again: from the default display of `0x10` (which already reads `0x10`) the
+`0x10`; so are `hex` and `signed_hex`), and the display already on screen is
+skipped: from the default display of `0x10` (which already reads `0x10`) the
 first press goes straight to `signed`, and a `[rbp-0x8]` displacement (which reads
 `-0x8`) continues after `signed_hex`. A display chosen elsewhere is picked up exactly:
 every Binary Ninja display type has its own place in the cycle.
@@ -123,9 +119,9 @@ hold, and starts with the current value. It accepts
 
 * decimal (`42`, `-16`), hexadecimal (`0x2a`), binary (`0b101010`), octal (`0o52`), with
   single underscores between digits as in Python (`0x1000_0000`);
-* character constants of up to eight characters: `'A'`, `'\n'`, `'\x41'`, `'\101'`,
-  `'RIFF'`. Several characters pack as C multi-character constants do (`'AB'` is
-  `0x4142`); with the prefix `le` they pack in little-endian memory order, so
+* character constants of up to eight characters, such as `'A'`, `'\n'`, `'\x41'`,
+  `'\101'` and `'RIFF'`. Several characters pack as C multi-character constants do
+  (`'AB'` is `0x4142`); with the prefix `le` they pack in little-endian memory order, so
   `le'\x7fELF'` is `0x464c457f`, the value an x86 instruction compares the first four
   bytes of an ELF file against. The escapes are `\a \b \t \n \v \f \r \" \' \? \\`,
   `\xHH` and octal `\N` to `\377`;
@@ -143,32 +139,33 @@ hold, and starts with the current value. It accepts
   number although unprefixed numbers mean decimal here.
 
 Values must lie between -2^63 and 2^64 - 1. A value that cannot be read is explained
-and the prompt opens again with your text, so a typo does not end the command.
+and the prompt opens again with your text (up to 8 times), so a typo does not end the
+command.
 
 The new value is stored in one of three ways, and the bytes are only written once the
 architecture disassembles the result to the same instruction with only that constant
 changed (same mnemonic, registers, punctuation and other constants; a displacement may
 change its sign, `[rbp-0x8]` becoming `[rbp+0x20]`):
 
-1. **In place, in a byte-aligned field.** The constant's bytes are located as a 1, 2, 4
+1. In place, in a byte-aligned field: the constant's bytes are located as a 1, 2, 4
    or 8-byte field (little- or big-endian, following the architecture), taking zero and
    sign extension into account, and rewritten. On x86-64, `add esp, 0x10` (`83 c4 10`)
    can become `add esp, 0x7f` this way, but not `add esp, 0x80`: the field is
    sign-extended, so `0x80` would read back as `0xffffff80`.
-2. **In place, in a bit field.** Otherwise the instruction's bits are probed: each bit
+2. In place, in a bit field: otherwise the instruction's bits are probed. Each bit
    is flipped and the result disassembled, which reveals the bits holding the
    constant, their scale and any PC-relative bias. This covers AArch64 `MOVZ`/`MOVK`
    and `ADD` immediates (including the `LSL #12` form), scaled branch offsets, RISC-V
    split immediates, x86 `call`/`jmp` targets and RIP-relative displacements, and ARM
    modified immediates (searched exhaustively). Instructions up to 16 bytes are probed.
-3. **Re-assembled.** If neither is possible and the setting below is on, the
+3. Re-assembled: if neither is possible and the setting below is on, the
    instruction text with the new value is assembled with the architecture's assembler.
    Because this can change the encoding (a 5-byte `jmp` may become a 2-byte short jump
    plus NOPs), Quick Actions first shows the old and new bytes and asks; the question
    can be turned off. A result longer than the original instruction is refused, so the
    following instructions are never overwritten. A shorter one is padded with NOPs: on
    x86 with Intel's recommended multi-byte NOPs (`0f 1f 00`, `0f 1f 44 00 00`, ...), so a
-   gap shows as one `nop` line rather than several. Built-in NOP encodings also cover
+   gap of several bytes shows as a single `nop` line. Built-in NOP encodings also cover
    AArch64, ARMv7 and Thumb-2 (both byte orders), MIPS, PowerPC and RISC-V; for other
    architectures the architecture's own `convert_to_nop` is used.
 
@@ -181,12 +178,13 @@ In an instruction whose other bytes are relocated (an absolute address operand i
 32-bit x86 code, such as `mov dword [g_flag], 0x1`), the constant can still be edited:
 only the bytes that change are written, and an edit that would change relocated bytes,
 or need re-assembly, is refused.
+
 Edit Constant changes the disassembly instruction: in an IL view, the constant under
 the cursor is used when the instruction has it. When it exists only in the IL, the
 status bar and the top of the prompt say so ("Note: 0x2a exists only in the MLIL; Edit
 Constant changes the disassembly instruction 'mov eax, 0x1' at 0x401000."), and the
 instruction's own constant is offered (with a list naming the same remark when it has
-several). Re-assembly needs an assembler for the architecture.
+several).
 
 Because probing the bits can disassemble the instruction a few thousand times, Edit
 Constant runs as a background task; its prompts and questions appear as usual.
@@ -201,20 +199,21 @@ Uses the variables of Medium Level IL or High Level IL. With the default setting
 views, Medium Level IL everywhere else. The variable is the one under the cursor; when
 the cursor is not on a variable, the variables (and global data variables) referenced
 at the cursor are offered, and the one followed last time is kept while the cursor is
-where the last step put it. **Choose Variable to Follow...** switches to another one.
+where the last step put it. Choose Variable to Follow... switches to another one.
 A global data variable of a structure or array type is followed through all of its
 bytes, so an access to one of its fields (`g_ctx+0x18`) counts as a use of it, and a
 cursor on such a field follows the whole variable.
 
-Uses are visited in the order the IL text reads: in High Level IL that follows the
-structured statements rather than addresses. Several uses at one address (`x = x + 1`)
-are visited one by one, and in an IL view the cursor goes to the IL line of the use.
+Uses are visited in the order the IL text reads, which in High Level IL is the order
+of the structured statements and can differ from address order. Several uses at one
+address (`x = x + 1`) are visited one by one, and in an IL view the cursor goes to the
+IL line of the use.
 After the last use, navigation wraps around to the first one (and the message says
 "wrapped around") unless the setting below is off.
 
 When the function's IL of that level has not been generated yet, it is generated in a
 background task (shown in the status bar), which moves the cursor once it is done; for
-**Choose Variable to Follow...** the list of variables opens once it is done. With High
+Choose Variable to Follow... the list of variables opens once it is done. With High
 Level IL, the first press in a function (and the first after Binary Ninja analyses it
 again) also works out the positions of its lines in such a task, because that renders
 the function's whole text. The positions are kept for the 8 most recently used
@@ -231,15 +230,19 @@ cancelled, and then the cursor does not move.
 Every command is available wherever a file is open, also where it cannot act: Binary
 Ninja silently ignores a key whose command is unavailable, so instead the command runs
 and says why. Results and failures appear in the log and, with the UI, for a few
-seconds in the status bar of the main window ("0x401005: 0x10 is now shown as signed
-decimal", "use 3 of 7", "Cycle Constant Display Forward: the instruction at 0x401025
-has no integer constant", "Display Constant as BOOL: the instruction at 0x401005 has no
-constant equal to 0 or 1", "Next Variable Use: no function contains 0x500000"). The
-commands meant for keys never open a dialog for a failure, so a key pressed in the
-wrong place does nothing worse than a status message. The commands that open dialogs
-anyway (Edit Constant, Choose Constant, Choose Variable to Follow) also show failures
-in a message box, for example why an instruction under a relocation cannot be edited.
-Nothing is changed when a command fails.
+seconds in the status bar of the main window, for example:
+
+* "0x401005: 0x10 is now shown as signed decimal"
+* "use 3 of 7"
+* "Cycle Constant Display Forward: the instruction at 0x401025 has no integer constant"
+* "Display Constant as BOOL: the instruction at 0x401005 has no constant equal to 0 or 1"
+* "Next Variable Use: no function contains 0x500000"
+
+The commands meant for keys report a failure only in the log and status bar, so a key
+pressed in the wrong place shows a status message and opens no dialog. The commands
+that open dialogs anyway (Edit Constant, Choose Constant, Choose Variable to Follow)
+also show failures in a message box, for example why an instruction under a relocation
+cannot be edited. A failed command leaves the file unchanged.
 
 ## Settings
 
@@ -357,7 +360,7 @@ UI bridge uses exist in the installed module; otherwise it is skipped.
 | Variable | Effect |
 | --- | --- |
 | `BN_API_PATH` | The directory containing the `binaryninja` package of an installed Binary Ninja, for `tests/test_api_conformance.py` (otherwise the usual install locations are tried). |
-| `QUICK_ACTIONS_PERF` | Set to any non-empty value to also check the wall-clock budgets of the fuzz and parser tests (off by default, since shared CI runners are much slower than a dev box). |
+| `QUICK_ACTIONS_PERF` | Set to any non-empty value to also check the wall-clock budgets of the fuzz and parser tests (off by default, because shared CI runners do not meet these wall-clock budgets reliably). |
 
 ## License
 

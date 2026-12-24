@@ -10,7 +10,7 @@ bit of the instruction in turn and asks a ``probe`` callback what the instructio
 decodes to; the callback returns the new value of the constant when nothing but that
 constant changed, and None otherwise.  A bit whose flip changes only the constant is a
 field bit, and ``value(bit set) - value(bit clear)`` is its weight.  When the weights
-are ``±scale * 2**k`` (one bit per ``k``, only the top one negative, as in a two's
+are ``+/-scale * 2**k`` (one bit per ``k``, only the top one negative, as in a two's
 complement field) the field is linear: ``value = bias + scale * field`` with the bias
 covering the PC and any fixed bits.  The new field value is then solved for directly.
 Bits whose weight does not fit that pattern (a shift selector, a rotation) are kept as

@@ -1,3 +1,3 @@
-"""Quick Actions: hotkey-friendly commands for display cycling and constant editing."""
+"""Quick Actions: commands for display cycling, constant editing and variable navigation, meant to be bound to keys."""
 
 __version__ = "1.0.5"
